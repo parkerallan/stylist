@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""The Stylist tools in the 3D viewport toolbar, and their shortcuts."""
+import bpy
+from bpy.types import WorkSpaceTool
+
+from . import words, core
+
+# Shortcuts shared by every Stylist tool. Also listed in the sidebar's Shortcuts panel (ui.py).
+COMMON = (
+    ('stylist.move', {'type': 'G', 'value': 'PRESS'}, None),
+    ('stylist.extend', {'type': 'E', 'value': 'PRESS'}, None),
+    ('stylist.duplicate', {'type': 'D', 'value': 'PRESS', 'shift': True}, None),
+    ('stylist.delete', {'type': 'X', 'value': 'PRESS'}, None),
+    ('stylist.delete', {'type': 'DEL', 'value': 'PRESS'}, None),
+    ('stylist.select_all', {'type': 'A', 'value': 'PRESS'}, None),
+    ('stylist.select_linked', {'type': 'L', 'value': 'PRESS'}, None),
+    ('stylist.weld', {'type': 'M', 'value': 'PRESS'}, None),
+    ('stylist.subdivide', {'type': 'W', 'value': 'PRESS'}, None),
+)
+
+SHORTCUTS = [
+    ('Select tool', [('Click', 'Select a point or a guide'), ('Shift Click', 'Add to the selection'),
+                     ('Drag a point', 'Move it'), ('Drag empty space', 'Box select'), ('Double-click', 'Select the whole guide')]),
+    ('Draw tool', [('Click', 'Place points, root first'), ('Drag', 'Draw freehand'), ('Enter / Right-click', 'Finish the guide'),
+                   ('Backspace', 'Remove the last point'), ('Esc', 'Cancel')]),
+    ('Scissors tool', [('Drag', 'Cut the guides the line crosses'), ('Ctrl Drag', 'Cut and delete the tip side')]),
+    ('Brush tool', [('Drag', 'Push points'), ('[ and ]', 'Brush size')]),
+    ('Any Stylist tool', [('G', 'Move selected points'), ('Ctrl while moving', 'Keep points on the head'), ('E', 'Extend from the tip'),
+                          ('Shift D', 'Duplicate'), ('X / Delete', 'Delete'), ('A', 'Select all / none'),
+                          ('L', 'Select whole guide'), ('M', 'Weld points'), ('W', 'Add points between selected')]),
+]
+
+
+def _settings_common(layout, st):
+    layout.prop(st, 'slide')
+
+
+class StylistSelectTool(WorkSpaceTool):
+    bl_space_type = 'VIEW_3D'
+    bl_context_mode = 'OBJECT'
+    bl_idname = 'stylist.tool_select'
+    bl_label = 'Stylist Select'
+    bl_description = (lambda _context, _item, _km, t='Select and move the points of hair guides': words.say(t, _context))
+    bl_icon = 'ops.generic.select_box'
+    bl_keymap = (
+        ('stylist.select', {'type': 'LEFTMOUSE', 'value': 'PRESS'}, {'properties': [('extend', False)]}),
+        ('stylist.select', {'type': 'LEFTMOUSE', 'value': 'PRESS', 'shift': True}, {'properties': [('extend', True)]}),
+        ('stylist.select_linked', {'type': 'LEFTMOUSE', 'value': 'DOUBLE_CLICK'}, None),
+    ) + COMMON
+
+    def draw_settings(context, layout, tool):
+        _settings_common(layout, context.scene.stylist)
+
+
+class StylistDrawTool(WorkSpaceTool):
+    bl_space_type = 'VIEW_3D'
+    bl_context_mode = 'OBJECT'
+    bl_idname = 'stylist.tool_draw'
+    bl_label = 'Stylist Draw'
+    bl_description = (lambda _context, _item, _km, t='Draw hair guides on the head: click point by point, or drag for a freehand stroke': words.say(t, _context))
+    bl_icon = 'ops.curve.draw'
+    bl_keymap = (
+        ('stylist.draw', {'type': 'LEFTMOUSE', 'value': 'PRESS'}, None),
+    ) + COMMON
+
+    def draw_settings(context, layout, tool):
+        layout.prop(context.scene.stylist, 'simplify')
+
+
+class StylistScissorsTool(WorkSpaceTool):
+    bl_space_type = 'VIEW_3D'
+    bl_context_mode = 'OBJECT'
+    bl_idname = 'stylist.tool_scissors'
+    bl_label = 'Stylist Scissors'
+    bl_description = (lambda _context, _item, _km, t='Cut hair guides by dragging a line across them': words.say(t, _context))
+    bl_icon = 'ops.mesh.knife_tool'
+    bl_keymap = (
+        ('stylist.scissors', {'type': 'LEFTMOUSE', 'value': 'PRESS'}, None),
+        ('stylist.scissors', {'type': 'LEFTMOUSE', 'value': 'PRESS', 'ctrl': True}, None),
+    ) + COMMON
+
+    def draw_settings(context, layout, tool):
+        layout.prop(context.scene.stylist, 'scissors_delete')
+
+
+class StylistBrushTool(WorkSpaceTool):
+    bl_space_type = 'VIEW_3D'
+    bl_context_mode = 'OBJECT'
+    bl_idname = 'stylist.tool_brush'
+    bl_label = 'Stylist Brush'
+    bl_description = (lambda _context, _item, _km, t='Push many guide points at once': words.say(t, _context))
+    bl_icon = 'brush.particle.comb'
+    bl_keymap = (
+        ('stylist.brush', {'type': 'LEFTMOUSE', 'value': 'PRESS'}, None),
+        ('stylist.brush', {'type': 'LEFTMOUSE', 'value': 'PRESS', 'ctrl': True}, None),
+        ('stylist.brush_size', {'type': 'LEFT_BRACKET', 'value': 'PRESS', 'repeat': True}, {'properties': [('factor', 1 / 1.2)]}),
+        ('stylist.brush_size', {'type': 'RIGHT_BRACKET', 'value': 'PRESS', 'repeat': True}, {'properties': [('factor', 1.2)]}),
+    ) + COMMON
+
+    def draw_settings(context, layout, tool):
+        st = context.scene.stylist
+        layout.prop(st, 'brush_size')
+        layout.prop(st, 'brush_strength')
+        layout.prop(st, 'brush_front_only')
+        _settings_common(layout, st)
+
+
+TOOLS = (StylistSelectTool, StylistDrawTool, StylistScissorsTool, StylistBrushTool)
+
+
+def register():
+    if bpy.app.background:
+        return
+    bpy.utils.register_tool(StylistSelectTool, separator=True, group=False)
+    bpy.utils.register_tool(StylistDrawTool, after={StylistSelectTool.bl_idname})
+    bpy.utils.register_tool(StylistScissorsTool, after={StylistDrawTool.bl_idname})
+    bpy.utils.register_tool(StylistBrushTool, after={StylistScissorsTool.bl_idname})
+
+
+def unregister():
+    if bpy.app.background:
+        return
+    for t in reversed(TOOLS):
+        try:
+            bpy.utils.unregister_tool(t)
+        except Exception:
+            pass

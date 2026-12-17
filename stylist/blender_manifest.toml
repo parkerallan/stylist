@@ -1,0 +1,28 @@
+schema_version = "1.0.0"
+
+id = "stylist"
+version = "0.1.0"
+name = "Stylist"
+tagline = "Game-ready head hair as curve hair or hair cards"
+maintainer = "Stylist developers"
+type = "add-on"
+
+blender_version_min = "5.2.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+
+tags = ["Modeling", "Object", "Import-Export"]
+
+[permissions]
+files = "Export glTF files and save hair textures as PNG"
+
+[build]
+paths_exclude_pattern = [
+  "__pycache__/",
+  "*.pyc",
+  ".*",
+  "/tests/",
+  "*.zip",
+  "*.blend",
+  "*.blend1",
+]
