@@ -34,6 +34,19 @@ class STYLIST_UL_variants(UIList):
         row.label(text=str(index + 1))
         row.prop(item, 'name', text='', emboss=False)
         row.prop(item, 'count', text='Strands')
+        row.operator('stylist.look_reset', text='', icon='LOOP_BACK', emboss=False).index = index
+
+
+class STYLIST_UL_cards(UIList):
+    def draw_item(self, context, layout, data, item, icon, active_data, active_propname, index):
+        n = sum(1 for g in data.guides[:index + 1] if not g.parent)
+        row = layout.row(align=True)
+        row.label(text=f'Card {n}')
+        row.prop(item.card, 'look', text='')
+
+    def filter_items(self, context, data, propname):
+        flags = [self.bitflag_filter_item if not g.parent else 0 for g in data.guides]
+        return flags, []
 
 
 class STYLIST_UL_profiles(UIList):
@@ -113,7 +126,10 @@ class STYLIST_PT_guides(_Panel):
         ob, h = _hair(context)
         sel = core.selected_guides(h)
         pts = [p for g in sel for p in g.points if p.select]
-        layout.label(text=words.say(f'{len(h.guides)} guides,  {len(sel)} selected,  {len(pts)} points selected', context))
+        gm = core.guide_map(h)
+        n_curves = sum(1 for g in h.guides if not core.is_arm(g, gm))
+        n_sel = len({core.root_of(h, g, gm).uid for g in sel})
+        layout.label(text=words.say(f'{n_curves} guides,  {n_sel} selected,  {len(pts)} points selected', context))
         col = layout.column(align=True)
         row = col.row(align=True)
         row.operator('stylist.extend', icon='FORWARD')
@@ -123,8 +139,13 @@ class STYLIST_PT_guides(_Panel):
         row.operator('stylist.subdivide', icon='PLUS')
         row.operator('stylist.reverse', icon='ARROW_LEFTRIGHT')
         row = col.row(align=True)
-        row.operator('stylist.weld', icon='AUTOMERGE_ON')
         row.operator('stylist.duplicate', icon='DUPLICATE')
+        row.operator_menu_enum('stylist.merge', 'at', text='Merge', icon='AUTOMERGE_OFF')
+        row.operator('stylist.split_end', icon='MOD_TRIANGULATE')
+        if h.mode == 'CURVES':
+            row = col.row(align=True)
+            row.operator('stylist.wall_add', icon='MESH_GRID')
+            row.operator('stylist.wall_remove', icon='X')
         row = col.row(align=True)
         row.operator('stylist.select_all')
         row.operator('stylist.delete', icon='X')
@@ -136,16 +157,10 @@ class STYLIST_PT_guides(_Panel):
             if len(pts) > 1:
                 box.operator('stylist.point_copy')
         if h.mode == 'CURVES':
-            col = layout.column(align=True)
-            col.operator('stylist.wall_add', icon='MESH_GRID')
-            col.operator('stylist.wall_remove', icon='X')
-            row = layout.row(align=True)
-            row.prop(h, 'cap_roots')
-            row.prop(h, 'cap_tips')
             ws = selected_walls(h)
             if ws:
                 box = layout.box()
-                box.label(text=f'Connection ({len(ws)} selected)')
+                box.label(text=f'Fill ({len(ws)} selected)')
                 box.prop(ws[0], 'segments')
                 box.prop(ws[0], 'bulge')
                 box.prop(ws[0], 'offset')
@@ -180,7 +195,7 @@ class STYLIST_PT_lock(_Panel):
                     box = layout.box()
                     box.label(text=title, icon=icon)
                     return box.column(align=True)
-                col = section('Shape', 'MOD_SKIN')
+                col = section('Overall Shape', 'MOD_SKIN')
                 col.prop(lk, 'profile', text='')
                 if lk.profile == 'POLYGON':
                     col.prop(lk, 'sides')
@@ -188,11 +203,6 @@ class STYLIST_PT_lock(_Panel):
                 col.prop(lk, 'thickness')
                 col.prop(lk, 'taper_root')
                 col.prop(lk, 'end_scale')
-                col = section('Rotation', 'DRIVER_ROTATIONAL_DIFFERENCE')
-                col.prop(lk, 'rot_root')
-                col.prop(lk, 'rot_mid')
-                col.prop(lk, 'rot_end')
-                col.prop(lk, 'twist')
                 col = section('Tip and Ends', 'SHARPCURVE')
                 col.prop(lk, 'tip_style', text='')
                 if lk.tip_style in ('POINT', 'CHISEL'):
@@ -308,6 +318,8 @@ class STYLIST_PT_cards(_Panel):
     def draw(self, context):
         layout = self.layout
         ob, h = _hair(context)
+        if h.guides:
+            layout.template_list('STYLIST_UL_cards', '', h, 'guides', h, 'card_index', rows=4)
         g = active_guide(h)
         if g is None:
             layout.label(text='Draw a guide: every guide carries a card', icon='INFO')
@@ -325,8 +337,6 @@ class STYLIST_PT_cards(_Panel):
         col.prop(c, 'taper_tip')
         col.prop(c, 'twist')
         col = layout.column(align=True)
-        col.prop(c, 'variant')
-        col.label(text='Variant 0 picks a lock at random')
         col.prop(c, 'flip')
         if g is not None:
             row = layout.row(align=True)
@@ -418,6 +428,6 @@ class STYLIST_PT_shortcuts(_Panel):
                 row.label(text=words.say(what, context))
 
 
-CLASSES = (STYLIST_UL_groups, STYLIST_UL_variants, STYLIST_UL_profiles, STYLIST_PT_main, STYLIST_PT_groups, STYLIST_PT_guides, STYLIST_PT_curves,
+CLASSES = (STYLIST_UL_groups, STYLIST_UL_variants, STYLIST_UL_cards, STYLIST_UL_profiles, STYLIST_PT_main, STYLIST_PT_groups, STYLIST_PT_guides, STYLIST_PT_curves,
            STYLIST_PT_lock, STYLIST_PT_profiles, STYLIST_PT_mesh, STYLIST_PT_cards, STYLIST_PT_texture,
            STYLIST_PT_shortcuts)

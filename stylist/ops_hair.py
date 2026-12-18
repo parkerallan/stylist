@@ -71,8 +71,7 @@ class STYLIST_OT_new_hair(Operator):
         h.card_defaults.width = size * 0.14
         core.add_group(h, 'Hair', GROUP_COLOURS[0])
         if self.mode == 'CARDS':
-            for preset in ('DENSE', 'MEDIUM', 'SPARSE', 'FLYAWAY'):
-                texture_ops.add_variant(h, preset)
+            texture_ops.add_variant(h, 'DENSE')
             texture_ops.regenerate(ob, immediate=True)
         build.rebuild(ob)
         for o in context.selected_objects:
@@ -156,7 +155,8 @@ class STYLIST_OT_group_assign(_Hair):
         h = ob.stylist
         grp = core.active_group(h)
         for g in core.selected_guides(h):
-            g.group = grp.uid
+            for x in core.family(h, g):
+                x.group = grp.uid
         done(context, ob)
         return {'FINISHED'}
 
@@ -222,21 +222,29 @@ class STYLIST_OT_apply_symmetry(_Hair):
             g = core.guide_map(h)[uid]
             P = core.coords(g)
             w, t = core.point_arrays(g)
+            y = core.point_scale_y(g)
             if np.all(np.abs(P[:, 0]) < tol):
                 mapping[uid] = uid      # a guide lying on the mirror plane is its own image
                 continue
             P = P.copy()
             P[:, 0] *= -1
             new = core.add_guide(h, P, uid_grp, like=g)
-            for p, wi, ti in zip(new.points, w, t):
-                p.width, p.tilt = float(wi), float(-ti)
+            for p, wi, ti, yi in zip(new.points, w, t, y):
+                p.width, p.tilt, p.scale_y = float(wi), float(-ti), float(yi)
             mapping[uid] = new.uid
+        gm = core.guide_map(h)
+        for uid, nu in mapping.items():
+            if nu != uid and gm[uid].parent in mapping:
+                gm[nu].parent = mapping[gm[uid].parent]
         for i in range(len(h.walls)):
             w = h.walls[i]
             if w.a in mapping and w.b in mapping and (mapping[w.a] != w.a or mapping[w.b] != w.b):
-                vals = (w.segments, w.bulge, w.offset, mapping[w.a], mapping[w.b])
+                vals = (w.segments, w.bulge, w.offset, mapping[w.a], mapping[w.b], w.ua0, w.ua1, w.ub0, w.ub1,
+                        build.path_text([(mapping.get(u, u), x, y) for u, x, y in build.fill_path(w, 0)]),
+                        build.path_text([(mapping.get(u, u), x, y) for u, x, y in build.fill_path(w, 1)]))
                 nw = h.walls.add()
-                nw.segments, nw.bulge, nw.offset, nw.a, nw.b = vals
+                (nw.segments, nw.bulge, nw.offset, nw.a, nw.b, nw.ua0, nw.ua1, nw.ub0, nw.ub1,
+                 nw.pa, nw.pb) = vals
         core.group_by_uid(h, uid_grp).mirror = False
         done(context, ob)
         return {'FINISHED'}
@@ -249,25 +257,51 @@ def _curve_poll(context):
     return ob is not None and ob.stylist.mode == 'CURVES'
 
 
-def _has_wall(h, a, b):
-    return any({w.a, w.b} == {a, b} for w in h.walls)
+def _fill_paths(h):
+    """The selected points of each of two hair curves as a path [(uid, first point, last point)] that can run
+    on from a curve into a split or branch growing at its last selected point. None unless exactly two curves."""
+    gm = core.guide_map(h)
+    tol = core.head_size(h.head) * 1e-5
 
+    def sel(g):
+        idx = {i for i, p in enumerate(g.points) if p.select}
+        if core.is_arm(g, gm):
+            q = Vector(g.points[0].co)
+            if any(p.select and (Vector(p.co) - q).length <= tol for p in gm[g.parent].points):
+                idx.add(0)
+        return idx
 
-def _add_wall(h, a, b, like=None):
-    if a == b or _has_wall(h, a, b):
-        return None
-    vals = (like.segments, like.bulge, like.offset) if like is not None else None
-    w = h.walls.add()
-    w.a, w.b = a, b
-    if vals:
-        w.segments, w.bulge, w.offset = vals
-    return w
+    out = []
+    roots = [g for g in h.guides if not core.is_arm(g, gm) and core.editable(h, g)]
+    for root in roots:
+        fam = core.family(h, root, gm)
+        picked = {g.uid: sel(g) for g in fam}
+        if sum(len(v - ({0} if core.is_arm(gm[u], gm) else set())) for u, v in picked.items()) < 2:
+            continue
+        g = next((x for x in fam if picked[x.uid]), None)
+        path = []
+        i0 = min(picked[g.uid])
+        while g is not None:
+            idx = picked[g.uid]
+            i = i0
+            while i + 1 in idx:
+                i += 1
+            path.append((g.uid, i0, i))
+            q = Vector(g.points[i].co)
+            arms = [a for a in fam if a.parent == g.uid and core.is_arm(a, gm) and 1 in picked[a.uid]
+                    and (Vector(a.points[0].co) - q).length <= tol and i + 1 not in idx]
+            g = max(arms, key=lambda a: len(picked[a.uid]), default=None)
+            i0 = 0
+        path = [x for x in path if x[2] > x[1]]
+        if path:
+            out.append(path)
+    return out if len(out) == 2 else None
 
 
 class STYLIST_OT_wall_add(_Hair):
     bl_idname = 'stylist.wall_add'
-    bl_label = 'Connect Curves'
-    bl_description = 'Fill the space between two selected curves with a surface'
+    bl_label = 'Fill'
+    bl_description = 'Fill between the selected points of two hair curves'
 
     @classmethod
     def poll(cls, context):
@@ -276,21 +310,34 @@ class STYLIST_OT_wall_add(_Hair):
     def execute(self, context):
         ob = core.get_hair(context)
         h = ob.stylist
-        sel = core.selected_guides(h)
-        if len(sel) != 2:
-            self.report({'INFO'}, 'Select exactly two curves')
+        paths = _fill_paths(h)
+        if paths is None:
+            self.report({'INFO'}, 'Select two or more points on each of two hair curves')
             return {'CANCELLED'}
-        if _add_wall(h, sel[0].uid, sel[1].uid) is None:
-            self.report({'INFO'}, 'These two curves are already connected')
-            return {'CANCELLED'}
+        pa, pb = paths
+        gm = core.guide_map(h)
+
+        def end(path, last):
+            u, i0, i1 = path[-1] if last else path[0]
+            return Vector(gm[u].points[i1 if last else i0].co)
+        A0, A1, B0, B1 = end(pa, False), end(pa, True), end(pb, False), end(pb, True)
+        if (A0 - B0).length + (A1 - B1).length > (A0 - B1).length + (A1 - B0).length:
+            pb = [(u, i1, i0) for u, i0, i1 in reversed(pb)]
+        a, b = pa[0][0], pb[0][0]
+        w = next((x for x in h.walls if {x.a, x.b} == {a, b}), None)
+        if w is None:
+            w = h.walls.add()
+        w.a, w.b = a, b
+        w.ua0, w.ua1, w.ub0, w.ub1 = float(pa[0][1]), float(pa[0][2]), float(pb[0][1]), float(pb[0][2])
+        w.pa, w.pb = build.path_text(pa), build.path_text(pb)
         done(context, ob)
         return {'FINISHED'}
 
 
 class STYLIST_OT_wall_remove(_Hair):
     bl_idname = 'stylist.wall_remove'
-    bl_label = 'Disconnect Curves'
-    bl_description = 'Remove the surface between the selected connected curves'
+    bl_label = 'Unfill'
+    bl_description = 'Remove the fill between the selected hair curves'
 
     @classmethod
     def poll(cls, context):
@@ -306,7 +353,7 @@ class STYLIST_OT_wall_remove(_Hair):
                 h.walls.remove(i)
                 n += 1
         if not n:
-            self.report({'INFO'}, 'No connections between the selected curves')
+            self.report({'INFO'}, 'No fill between the selected hair curves')
             return {'CANCELLED'}
         done(context, ob)
         return {'FINISHED'}
@@ -314,8 +361,8 @@ class STYLIST_OT_wall_remove(_Hair):
 
 class STYLIST_OT_wall_copy(_Hair):
     bl_idname = 'stylist.wall_copy'
-    bl_label = 'Copy to Selected Connections'
-    bl_description = 'Give every connection between the selected curves the settings shown here'
+    bl_label = 'Copy to Selected Fills'
+    bl_description = 'Give every selected fill these settings'
 
     @classmethod
     def poll(cls, context):
@@ -390,7 +437,8 @@ class STYLIST_OT_settings_copy(_Hair):
 
 def active_guide(h):
     """The guide whose settings the sidebar shows: the last one clicked if still selected, else the first selected."""
-    sel = core.selected_guides(h)
+    gm = core.guide_map(h)
+    sel = [core.root_of(h, g, gm) for g in core.selected_guides(h)]
     for g in sel:
         if g.uid == h.active_guide:
             return g

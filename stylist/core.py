@@ -196,6 +196,9 @@ def remove_guides(h, uids):
     for i in reversed(range(len(h.guides))):
         if h.guides[i].uid in uids:
             h.guides.remove(i)
+    for g in h.guides:
+        if g.parent in uids:
+            g.parent = 0      # its parent is gone: the arm becomes a curve of its own
     for i in reversed(range(len(h.walls))):
         if h.walls[i].a in uids or h.walls[i].b in uids:
             h.walls.remove(i)
@@ -225,6 +228,17 @@ def point_arrays(g):
     return w, t
 
 
+def point_scale_y(g):
+    y = np.empty(len(g.points))
+    g.points.foreach_get('scale_y', y)
+    return y
+
+
+def copy_point(src, dst):
+    """Give dst the width, thickness and tilt of src."""
+    dst.width, dst.scale_y, dst.tilt = src.width, src.scale_y, src.tilt
+
+
 def selected_guides(h):
     return [g for g in h.guides if editable(h, g) and any(p.select for p in g.points)]
 
@@ -233,6 +247,7 @@ def deselect_all(h):
     for g in h.guides:
         for p in g.points:
             p.select = False
+            p.order = 0
     for w in h.walls:
         w.select = False
 
@@ -244,3 +259,53 @@ def dense(g, sub=10):
         return P
     pts, _ = geom.spline(P, sub)
     return pts
+
+
+def next_order(h):
+    """The number for the next point picked, so merging knows which point was selected first or last."""
+    return max((p.order for g in h.guides for p in g.points), default=0) + 1
+
+
+# ---------------------------------------------------------------- forked curves
+
+def is_arm(g, gm):
+    """True if g grows from another curve (a split end or a branch)."""
+    return g.parent != 0 and g.parent != g.uid and g.parent in gm
+
+
+def root_of(h, g, gm=None):
+    """The curve a fork grows from: g itself unless g is an arm."""
+    gm = gm or guide_map(h)
+    seen = {g.uid}
+    while is_arm(g, gm):
+        g = gm[g.parent]
+        if g.uid in seen:
+            break
+        seen.add(g.uid)
+    return g
+
+
+def family(h, g, gm=None):
+    """Every line of the forked curve g belongs to, parents before their arms."""
+    gm = gm or guide_map(h)
+    root = root_of(h, g, gm)
+    kids = {}
+    for x in h.guides:
+        if is_arm(x, gm):
+            kids.setdefault(x.parent, []).append(x)
+    out, todo = [], [root]
+    while todo:
+        x = todo.pop(0)
+        if any(y.uid == x.uid for y in out):
+            continue
+        out.append(x)
+        todo += kids.get(x.uid, [])
+    return out
+
+
+def add_arm(h, parent, points):
+    """A new arm of `parent`'s fork. points[0] must lie on the point it grows from."""
+    puid, pgroup = parent.uid, parent.group
+    a = add_guide(h, points, pgroup, like=parent)
+    a.parent = puid
+    return a

@@ -9,19 +9,22 @@ FIELDS = ('count', 'length', 'length_random', 'spread', 'root_thickness', 'tip_t
           'clump', 'clump_count', 'frizz', 'flyaways', 'ends', 'color', 'root_darken', 'tip_lighten', 'variation',
           'highlight_amount', 'highlight_width', 'highlight_color', 'seed')
 
+LOOK_ITEMS = [
+    ('DENSE', 'Dense', 'A full lock for covering the scalp'),
+    ('MEDIUM', 'Medium', 'A general-purpose lock'),
+    ('SPARSE', 'Sparse', 'A thin lock for breaking up the surface'),
+    ('FLYAWAY', 'Flyaway', 'A few loose strands'),
+    ('LASH', 'Lash', 'A row of eyelashes')]
+
+STRAND_FIELDS = ('count', 'length', 'length_random', 'spread', 'root_thickness', 'tip_thickness', 'ends')
+
+# each preset sets its look's strand and shape settings
 PRESETS = {
-    'DENSE': dict(count=260, length=0.97, length_random=0.15, spread=0.9, root_thickness=2.6, tip_thickness=1.2, clump=0.35,
-                  clump_count=5, frizz=0.05, flyaways=0.02, ends='TAPERED'),
-    'MEDIUM': dict(count=120, length=0.95, length_random=0.25, spread=0.8, root_thickness=2.4, tip_thickness=1.0, clump=0.5,
-                   clump_count=4, frizz=0.1, flyaways=0.05, ends='TAPERED'),
-    'SPARSE': dict(count=45, length=0.92, length_random=0.35, spread=0.7, root_thickness=2.0, tip_thickness=0.8, clump=0.6,
-                   clump_count=3, frizz=0.15, flyaways=0.1, ends='WISPY'),
-    'FLYAWAY': dict(count=12, length=0.9, length_random=0.5, spread=0.6, root_thickness=1.6, tip_thickness=0.6, clump=0.1,
-                    clump_count=2, frizz=0.35, flyaways=0.6, ends='WISPY'),
-    'BROW': dict(count=70, length=0.9, length_random=0.4, spread=0.95, root_thickness=5.0, tip_thickness=1.2, clump=0.15,
-                 clump_count=6, frizz=0.05, flyaways=0.0, ends='TAPERED', wave_size=0.0),
-    'LASH': dict(count=22, length=0.95, length_random=0.3, spread=0.95, root_thickness=7.0, tip_thickness=1.0, clump=0.55,
-                 clump_count=7, frizz=0.0, flyaways=0.0, ends='TAPERED', wave_size=0.0),
+    'DENSE': dict(count=900, length=0.97, length_random=0.08, spread=0.97, root_thickness=8.0, tip_thickness=4.0, ends='TAPERED', clump=0.0, clump_count=5, frizz=0.0, flyaways=0.0),
+    'MEDIUM': dict(count=600, length=0.95, length_random=0.18, spread=0.92, root_thickness=7.0, tip_thickness=3.5, ends='TAPERED', clump=0.15, clump_count=4, frizz=0.0, flyaways=0.0),
+    'SPARSE': dict(count=260, length=0.92, length_random=0.3, spread=0.85, root_thickness=6.0, tip_thickness=3.0, ends='WISPY', clump=0.3, clump_count=3, frizz=0.0, flyaways=0.02),
+    'FLYAWAY': dict(count=60, length=0.9, length_random=0.5, spread=0.8, root_thickness=4.0, tip_thickness=2.0, ends='WISPY', clump=0.1, clump_count=2, frizz=0.0, flyaways=0.5),
+    'LASH': dict(count=60, length=0.95, length_random=0.3, spread=0.95, root_thickness=18.0, tip_thickness=3.0, ends='TAPERED', clump=0.5, clump_count=7, frizz=0.0, flyaways=0.0),
 }
 
 HAIR_TYPES = {

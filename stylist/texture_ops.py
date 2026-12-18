@@ -80,7 +80,7 @@ def regenerate(ob, immediate=False):
     if h.mode != 'CARDS':
         return
     if not h.variants:
-        add_variant(h, 'MEDIUM')
+        add_variant(h, 'DENSE')
     size = int(h.texture_size)
     if size > 1024 and not immediate and not bpy.app.background:
         _write(ob, 1024)
@@ -98,14 +98,50 @@ def add_variant(h, preset='MEDIUM', like=None):
     v = h.variants.add()
     v.name = preset.title()
     src = dict(texture.PRESETS.get(preset, {}))
-    if like is not None:
-        for f in ('color', 'root_darken', 'tip_lighten', 'variation', 'highlight_amount', 'highlight_width', 'highlight_color',
-                  'wave_size', 'wave_frequency'):
-            src.setdefault(f, tuple(getattr(like, f)) if f.endswith('color') else getattr(like, f))
+    if like is not None:     # what the preset doesn't set stays as the current look has it
+        for f in texture.FIELDS:
+            if f not in src and f != 'seed':
+                v_ = getattr(like, f)
+                src.setdefault(f, tuple(v_) if f.endswith('color') else v_)
     for k, val in src.items():
         setattr(v, k, val)
+    v.preset = preset
     v.seed = len(h.variants)
     return v
+
+
+PRESET_ITEMS = texture.LOOK_ITEMS
+
+
+class STYLIST_OT_card_look(Operator):
+    bl_idname = 'stylist.card_look'
+    bl_label = 'Look'
+    bl_description = 'Give the selected cards this look (with no cards selected: every card)'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    preset: EnumProperty(name='Look', items=PRESET_ITEMS)
+
+    @classmethod
+    def poll(cls, context):
+        ob = core.get_hair(context)
+        return ob is not None and ob.stylist.mode == 'CARDS'
+
+    def execute(self, context):
+        ob = core.get_hair(context)
+        h = ob.stylist
+        idx = next((i for i, v in enumerate(h.variants)
+                    if v.preset == self.preset or (not v.preset and v.name == self.preset.title())), None)
+        if idx is None:
+            like = h.variants[h.active_variant] if h.variants and h.active_variant < len(h.variants) else None
+            add_variant(h, self.preset, like)
+            idx = len(h.variants) - 1
+        cards = core.selected_guides(h) or [g for g in h.guides if core.editable(h, g)]
+        for g in cards:
+            g.card.variant = idx + 1
+        h.active_variant = idx
+        regenerate(ob)
+        build.rebuild(ob)
+        return {'FINISHED'}
 
 
 class STYLIST_OT_variant_add(Operator):
@@ -119,7 +155,6 @@ class STYLIST_OT_variant_add(Operator):
         ('MEDIUM', 'Medium', 'A general-purpose lock'),
         ('SPARSE', 'Sparse', 'A thin lock for breaking up the surface'),
         ('FLYAWAY', 'Flyaway', 'A few loose strands'),
-        ('BROW', 'Brow', 'Short thick hairs for eyebrows'),
         ('LASH', 'Lash', 'A row of eyelashes')])
 
     @classmethod
@@ -133,6 +168,44 @@ class STYLIST_OT_variant_add(Operator):
         like = h.variants[h.active_variant] if h.variants and h.active_variant < len(h.variants) else None
         add_variant(h, self.preset, like)
         h.active_variant = len(h.variants) - 1
+        regenerate(ob)
+        build.rebuild(ob)
+        return {'FINISHED'}
+
+
+class STYLIST_OT_look_reset(Operator):
+    bl_idname = 'stylist.look_reset'
+    bl_label = 'Reset Look'
+    bl_description = 'Set every setting of this look back to its preset\'s default'
+    bl_options = {'REGISTER', 'UNDO'}
+
+    index: bpy.props.IntProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    @classmethod
+    def poll(cls, context):
+        ob = core.get_hair(context)
+        return ob is not None and ob.stylist.mode == 'CARDS'
+
+    def execute(self, context):
+        ob = core.get_hair(context)
+        h = ob.stylist
+        if not 0 <= self.index < len(h.variants):
+            return {'CANCELLED'}
+        v = h.variants[self.index]
+        key = v.preset or v.name.upper()
+        if key not in texture.PRESETS:
+            return {'CANCELLED'}
+        # every setting back to its default, then the preset's own values
+        for prop in v.bl_rna.properties:
+            k = prop.identifier
+            if k in ('rna_type', 'name', 'preset', 'seed') or prop.is_readonly:
+                continue
+            if prop.type in ('FLOAT', 'INT', 'BOOLEAN'):
+                setattr(v, k, tuple(prop.default_array) if getattr(prop, 'is_array', False) else prop.default)
+            elif prop.type == 'ENUM':
+                setattr(v, k, prop.default)
+        for k, val in texture.PRESETS[key].items():
+            setattr(v, k, val)
         regenerate(ob)
         build.rebuild(ob)
         return {'FINISHED'}
@@ -260,5 +333,5 @@ def save_png(img, path):
     img.save(filepath=path, save_copy=True)
 
 
-CLASSES = (STYLIST_OT_variant_add, STYLIST_OT_variant_remove, STYLIST_OT_hair_type, STYLIST_OT_colour_all,
+CLASSES = (STYLIST_OT_card_look, STYLIST_OT_look_reset, STYLIST_OT_variant_add, STYLIST_OT_variant_remove, STYLIST_OT_hair_type, STYLIST_OT_colour_all,
            STYLIST_OT_texture_refresh, STYLIST_OT_texture_save)

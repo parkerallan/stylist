@@ -19,8 +19,9 @@ def _sample(g, fr, sub=12):
         u = u  # already 0..1
     wd = np.interp(u, idx, w)
     td = np.interp(u, idx, t)
-    pos, (wr, tr), L = geom.resample(pts, fr, (wd, td))
-    return pos, wr, tr, L
+    yd = np.interp(u, idx, core.point_scale_y(g))
+    pos, (wr, tr, yr), L = geom.resample(pts, fr, (wd, td, yd))
+    return pos, wr, tr, L, yr
 
 
 def _point_fractions(g, segments, sub=12):
@@ -39,42 +40,274 @@ def _variant_index(h, g):
     v = g.card.variant
     if 1 <= v <= nv:
         return v - 1, nv
-    return ((g.uid * 2654435761) >> 7) % nv, nv
+    return 0, nv     # no look of its own: the first look
 
 
-def build_cards(h, bvh):
+def _fork_frac(P, q):
+    """Arc-length fraction along the curve through P of the place nearest q: where an arm grows from."""
+    pts, _u = geom.spline(P, 12)
+    s = geom.arclen(pts)
+    if s[-1] < 1e-12:
+        return 0.0
+    q = np.asarray(q, dtype=float)
+    a, b = pts[:-1], pts[1:]
+    d = b - a
+    dd = np.maximum((d * d).sum(1), 1e-18)
+    t = np.clip(((q - a) * d).sum(1) / dd, 0, 1)
+    near = a + d * t[:, None]
+    i = int(np.argmin(np.linalg.norm(near - q, axis=1)))
+    return float((s[i] + (s[i + 1] - s[i]) * t[i]) / s[-1])
+
+
+def _arms(h, g, gm, drawn):
+    """The arms growing from g that are built with it, and the fraction along g where each grows from."""
+    P = core.coords(g)
+    out = []
+    for a in h.guides:
+        if a.parent == g.uid and a.uid != g.uid and a.uid in drawn and a.uid not in out:
+            out.append((a, _fork_frac(P, a.points[0].co)))
+    return out
+
+
+def _families(h, drawn):
+    """Each forked curve as (root, [lines in build order]); a line whose parent is not built is a root of its own."""
+    gm = {g.uid: g for g in h.guides}
+    roots = [g for g in h.guides if g.uid in drawn and not (g.parent and g.parent != g.uid and g.parent in drawn)]
+    return gm, roots
+
+
+def _row_at(fr, f):
+    return int(np.argmin(np.abs(fr - np.clip(f, 0, 1))))
+
+
+# ---------------------------------------------------------------- forked curves
+#
+# A forked curve is one lock (or one card) that divides. Each line of the fork is sampled into rows; an arm's first
+# row is its parent's row where it grows. At a fork the cross-section is cut in parts, one per line leaving it, so
+# the parts share the edges along the cuts and nothing overlaps. Past the fork each part slides over onto its own
+# line. Cross-sections are kept in the root's own coordinates, so every cut of the fork is known before any ring is
+# made and every ring has a vertex wherever a cut meets it.
+
+class _Node:
+    def __init__(self, g, rows):
+        self.g = g
+        self.rows = rows
+        self.forks = {}         # row -> [arm nodes]
+
+
+def _fork_nodes(h, root, gm, drawn, rows_fn):
+    """The lines of a fork with their rows, parents first. rows_fn(g, extra fractions, start fraction, snap)
+    returns a dict with 'fr', 'gfr', 'pts' and the per-row data, or None; snap_fn(rows, r) gives an arm's first row."""
+    nodes = []
+    todo = [(root, 0.0, None, None, None)]
+    seen = set()
+    while todo:
+        g, gs, snap, parent, f = todo.pop(0)
+        if g.uid in seen:
+            continue
+        seen.add(g.uid)
+        arms = _arms(h, g, gm, drawn)
+        rows = rows_fn(g, np.array([fa for _a, fa in arms]), gs, snap)
+        if rows is None:
+            continue
+        node = _Node(g, rows)
+        nodes.append(node)
+        if parent is not None:
+            parent.forks.setdefault(f, []).append(node)
+        for a, fa in arms:
+            r = _row_at(rows['fr_rows'], fa)
+            todo.append((a, float(rows['gfr'][r]), rows['snap'](r), node, r))
+    return nodes
+
+
+def _plan(root, start, split):
+    """Walk the fork from its root: [(node, first row, last row, state, from_fork, to_fork)] for every stretch
+    between forks. split(state, node, row, directions) gives one state per line leaving the fork, in that order."""
+    spans = []
+
+    def walk(node, r0, state, from_fork):
+        n = len(node.rows['fr'])
+        cur = r0
+        for r in sorted(node.forks):
+            kids = node.forks[r]
+            if r > cur:
+                spans.append((node, cur, r, state, from_fork, True))
+            pts = node.rows['pts']
+            leave = []
+            if r < n - 1:
+                leave.append((None, pts[r + 1] - pts[r]))
+            for k in kids:
+                kp = k.rows['pts']
+                leave.append((k, kp[min(1, len(kp) - 1)] - kp[0]))
+            states = split(state, node, r, [d for _k, d in leave])
+            main = None
+            for (k, _d), st in zip(leave, states):
+                if k is None:
+                    main = st
+                else:
+                    walk(k, 0, st, True)
+            if main is None:
+                return
+            state, cur, from_fork = main, r, True
+        if cur < n - 1:
+            spans.append((node, cur, n - 1, state, from_fork, False))
+
+    walk(root, 0, start, False)
+    return spans
+
+
+def _blend(pts):
+    """0 at the first row to 1 at the last, smoothly, along the arc."""
+    s = geom.arclen(pts)
+    t = s / s[-1] if s[-1] > 1e-12 else np.linspace(0, 1, len(pts))
+    return t * t * (3 - 2 * t)
+
+
+# ---------------------------------------------------------------- cards
+
+def _card_rows(h, g, c, bvh, extra, gs, snap):
+    """Rows of one line of a card: rows at `extra` fractions too, fractions measured from gs of the whole fork's
+    length, and its first row replaced by `snap` (its parent's row) when it is an arm."""
+    fr = _point_fractions(g, c.segments)
+    if len(extra):
+        fr = np.unique(np.concatenate([fr, np.clip(extra, 0, 1)]))
+    pos, wr, tr, L, _yr = _sample(g, fr)
+    if L < 1e-9:
+        return None
+    pos = core.lift(h, bvh, pos)
+    gfr = gs + (1 - gs) * fr
+    T, S, N = geom.frames_hint(pos, core.outward(bvh, pos))
+    S2, _N2 = geom.roll(S, N, tr + c.twist * gfr)
+    W = c.width * (c.taper_root + (c.taper_tip - c.taper_root) * gfr) * wr
+    if snap is not None:
+        pos[0], S2[0], W[0] = snap
+    rows = dict(fr=fr, fr_rows=fr, gfr=gfr, pts=pos, pos=pos, S2=S2, W=W)
+    rows['snap'] = lambda r: (pos[r].copy(), S2[r].copy(), float(W[r]))
+    return rows
+
+
+def _card_split(state, node, r, dirs):
+    """Cut the card's band of width [a, b] (fractions of the root's width) into equal parts, left to right in the
+    order the lines leave."""
+    a, b, _os, oe = state
+    n = len(dirs)
+    S2 = node.rows['S2'][r]
+    order = np.argsort([float(np.dot(d, S2)) for d in dirs], kind='stable')
+    cuts = np.linspace(a, b, n + 1)
+    out = [None] * n
+    for k, i in enumerate(order):
+        lo, hi = float(cuts[k]), float(cuts[k + 1])
+        out[i] = (lo, hi, oe, (lo + hi) / 2)
+    return out
+
+
+def build_cards(h, bvh, tol=1e-6):
     pieces = []
-    for g in h.guides:
-        if len(g.points) < 2 or not core.visible(h, g):
-            continue
-        c = g.card
-        fr = _point_fractions(g, c.segments)
-        pos, wr, tr, L = _sample(g, fr)
-        if L < 1e-9:
-            continue
-        pos = core.lift(h, bvh, pos)
-        T, S, N = geom.frames_hint(pos, core.outward(bvh, pos))
-        S2, _N2 = geom.roll(S, N, tr + c.twist * fr)
-        width = c.width * (c.taper_root + (c.taper_tip - c.taper_root) * fr) * wr
-        lo, hi = geom.no_fold(pos, S2, -0.5 * width, 0.5 * width)
-        cols = geom.card_columns(pos, S2, lo, hi, c.strip_ratio, c.max_strips)
-        V, F, _k = geom.card_strip_edges(pos, S2, lo, hi, cols)
-        vi, nv = _variant_index(h, g)
+    drawn = {g.uid for g in h.guides if len(g.points) >= 2 and core.visible(h, g)}
+    gm, roots = _families(h, drawn)
+    for root in roots:
+        c = root.card
+        vi, nv = _variant_index(h, root)
         u0, u1 = vi / nv, (vi + 1) / nv
         if c.flip:
             u0, u1 = u1, u0
-        us = [u0 + (u1 - u0) * j / cols for j in range(cols + 1)]
-        UV = [[(us[j], 1 - fr[r]), (us[j + 1], 1 - fr[r]), (us[j + 1], 1 - fr[r + 1]), (us[j], 1 - fr[r + 1])]
-              for r in range(len(fr) - 1) for j in range(cols)]
-        dist = float(core.surface_distance(bvh, pos).mean())
+        nodes = _fork_nodes(h, root, gm, drawn, lambda g, ex, gs, sn: _card_rows(h, g, c, bvh, ex, gs, sn))
+        if not nodes:
+            continue
+        spans = _plan(nodes[0], (0.0, 1.0, 0.5, 0.5), _card_split)
+        # columns across the whole card, so that every part gets whole columns
+        rr = nodes[0].rows
+        base = geom.card_columns(rr['pos'], rr['S2'], -0.5 * rr['W'], 0.5 * rr['W'], c.strip_ratio, c.max_strips)
+        need = 1
+        for _n, _r0, _r1, (a, b, _o1, _o2), _f, _t in spans:
+            need = math.lcm(need, max(1, int(round(1.0 / max(b - a, 1e-6)))))
+        cols0 = int(math.ceil(base / need) * need)
+        Vs, Fs, UVs, P_all, vbase = [], [], [], [], 0
+        for node, r0, r1, (a, b, os_, oe), from_fork, to_fork in spans:
+            rows = node.rows
+            sl = slice(r0, r1 + 1)
+            pos, S2, W, gfr = rows['pos'][sl], rows['S2'][sl], rows['W'][sl], rows['gfr'][sl]
+            o = os_ + (oe - os_) * _blend(pos)
+            lo0, hi0 = (a - o) * W, (b - o) * W
+            lo, hi = geom.no_fold(pos, S2, lo0, hi0)
+            # rows shared with another part of the fork keep their exact edges
+            if from_fork:
+                lo[0], hi[0] = lo0[0], hi0[0]
+            if to_fork:
+                lo[-1], hi[-1] = lo0[-1], hi0[-1]
+            cols = max(1, int(round((b - a) * cols0)))
+            V, F, _k = geom.card_strip_edges(pos, S2, lo, hi, cols)
+            us = [u0 + (u1 - u0) * (a + (b - a) * j / cols) for j in range(cols + 1)]
+            UVs += [[(us[j], 1 - gfr[q]), (us[j + 1], 1 - gfr[q]), (us[j + 1], 1 - gfr[q + 1]), (us[j], 1 - gfr[q + 1])]
+                    for q in range(len(pos) - 1) for j in range(cols)]
+            Vs.append(V)
+            Fs += [[i + vbase for i in f] for f in F]
+            P_all.append(pos)
+            vbase += len(V)
+        if not Vs:
+            continue
+        V, F, UV = np.vstack(Vs), Fs, UVs
+        if len(Vs) > 1:
+            V, F, _t, UV = geom.weld(V, F, tol, corners=UV)
+        dist = float(core.surface_distance(bvh, np.vstack(P_all)).mean())
         pieces.append((dist, V, F, UV))
-        grp = core.group_by_uid(h, g.group)
+        grp = core.group_by_uid(h, root.group)
         if grp is not None and grp.mirror:
             Vm, Fm, UVm = geom.mirror_piece(V, F, UV)
             pieces.append((dist, Vm, Fm, UVm))
     if h.sort_cards:
         pieces.sort(key=lambda p: p[0])
     return [(V, F, UV, 0) for _d, V, F, UV in pieces]
+
+
+# ---------------------------------------------------------------- cross-sections of a forked lock
+
+def _clip(poly, e, lo, hi, eps=1e-9):
+    """The part of the polygon (n, 2) where lo <= p . e <= hi (Sutherland-Hodgman, order kept)."""
+    out = [np.asarray(p, dtype=float) for p in poly]
+    for side, v in ((1.0, lo), (-1.0, hi)):
+        if v is None or not out:
+            continue
+        src, out = out, []
+        dist = [side * (float(np.dot(p, e)) - v) for p in src]
+        for i in range(len(src)):
+            p, q = src[i], src[(i + 1) % len(src)]
+            dp, dq = dist[i], dist[(i + 1) % len(src)]
+            if dp >= -eps:
+                out.append(p)
+            if (dp > eps and dq < -eps) or (dp < -eps and dq > eps):
+                t = dp / (dp - dq)
+                out.append(p + (q - p) * t)
+    return np.array(out) if len(out) >= 3 else None
+
+
+def _refine(poly, lines, eps=1e-9):
+    """The polygon with a vertex added wherever one of the cut lines crosses an edge."""
+    out = []
+    n = len(poly)
+    for i in range(n):
+        p, q = poly[i], poly[(i + 1) % n]
+        out.append(p)
+        ts = []
+        for e, v in lines:
+            dp, dq = float(np.dot(p, e)) - v, float(np.dot(q, e)) - v
+            if (dp > eps and dq < -eps) or (dp < -eps and dq > eps):
+                ts.append(dp / (dp - dq))
+        for t in sorted(ts):
+            x = p + (q - p) * t
+            if np.linalg.norm(x - out[-1]) > 1e-7:
+                out.append(x)
+    return np.array(out)
+
+
+def _centroid(poly):
+    x, y = poly[:, 0], poly[:, 1]
+    x2, y2 = np.roll(x, -1), np.roll(y, -1)
+    cr = x * y2 - x2 * y
+    a = cr.sum() / 2
+    if abs(a) < 1e-12:
+        return poly.mean(0)
+    return np.array([((x + x2) * cr).sum(), ((y + y2) * cr).sum()]) / (6 * a)
 
 
 def _profile_points(scene, key, sides=6):
@@ -141,18 +374,38 @@ def _radial(head, p):
 
 
 def _tube_faces_outward(V, F, centers, k):
-    r = max(0, (len(centers) - 1) // 2 - 1)
-    f = F[r * k]
-    ref = V[f].mean(0) - (centers[r] + centers[r + 1]) * 0.5
-    if float(np.dot(geom.face_normal(V, f), ref)) < 0:
+    """Wind the tube's faces outward, judged over all its side faces (one face alone can be degenerate)."""
+    m = len(centers)
+    score = 0.0
+    for r in range(m - 1):
+        mid = (centers[r] + centers[r + 1]) * 0.5
+        for j in range(k):
+            f = F[r * k + j]
+            p = V[f]
+            n = np.cross(p[2] - p[0], p[3] - p[1]) if len(f) == 4 else np.cross(p[1] - p[0], p[2] - p[0])
+            score += float(np.dot(n, p.mean(0) - mid))
+    if score < 0:
         return [list(reversed(x)) for x in F]
     return F
 
 
-def build_lock(h, g, bvh, scene, tol):
-    """Mesh of a single curve with a profile: a swept lock, a curled lock or a braid."""
-    lk = g.lock
-    rng = np.random.default_rng([lk.vary_seed, g.uid & 0x7fffffff])
+def _merge_rows(x, eps=1e-7):
+    """Sorted, with values closer than eps to the one before dropped."""
+    x = np.sort(np.asarray(x, dtype=float))
+    if len(x) < 2:
+        return x
+    return x[np.concatenate([[True], np.diff(x) > eps])]
+
+
+def build_lock(h, g, bvh, scene, tol, root=None, extra=(), gs=0.0, snap=None, rows_only=False, clear=()):
+    """Mesh of a single curve with a profile: a swept lock, a curled lock or a braid.
+    In a forked curve every line is built with the root's settings (`root`); `extra` are fractions along g where
+    arms grow, which get a row each; gs is where g starts along the whole fork; `snap` is the parent's row an arm
+    grows from, which becomes the arm's first row. With rows_only (not for braids) the rows are returned instead
+    of a mesh, for building the fork as one lock. Otherwise returns (V, F, C, islands)."""
+    root = root if root is not None else g
+    lk = root.lock
+    rng = np.random.default_rng([lk.vary_seed, root.uid & 0x7fffffff])
     r_width, r_length, r_rot = rng.random(3)
     keep = 1.0 - lk.vary_length * r_length
     dense, _u = geom.spline(core.coords(g), 12)
@@ -165,14 +418,25 @@ def build_lock(h, g, bvh, scene, tol):
         rows = max(rows, int(lk.braid_tightness * 5) + 1)
     if rows != len(fr):
         fr = _tip_rows(np.linspace(0, 1, min(rows, 600)), lk)
-    pos, wr, tr, L = _sample(g, fr * keep)
+    for lo, hi in clear:
+        # a fill runs here: its own rows replace this curve's
+        x = fr * keep
+        fr = fr[(x <= lo + 1e-9) | (x >= hi - 1e-9)]
+    extra = np.clip(np.asarray(extra, dtype=float) / max(keep, 1e-6), 0, 1)
+    if len(extra):
+        fr = _merge_rows(np.concatenate([fr, extra]))
+    pos, wr, tr, L, yr = _sample(g, fr * keep)
     if L < 1e-9:
         return None
     pos = core.lift(h, bvh, pos)
-    n0 = _radial(h.head, pos[0])
-    T, S, N = geom.frames_transport(pos, n0, up=np.array([0.0, 0.0, 1.0]))
-    rot = geom.three(lk.rot_root, lk.rot_mid, lk.rot_end, fr) + lk.twist * fr + lk.vary_rotation * (2 * r_rot - 1)
-    rad = _lock_radius(lk, fr, wr) * (1.0 - lk.vary_width * r_width)
+    gfr = gs + (1 - gs) * fr
+    if snap is not None:
+        pos[0] = snap[0]
+        T, S, N = geom.frames_transport(pos, snap[5])
+    else:
+        T, S, N = geom.frames_transport(pos, _radial(h.head, pos[0]), up=np.array([0.0, 0.0, 1.0]))
+    rot = lk.vary_rotation * (2 * r_rot - 1)
+    rad = _lock_radius(lk, gfr, wr) * (1.0 - lk.vary_width * r_width)
     if lk.noise > 0:
         grow = np.clip(fr / 0.2, 0, 1)
         grow = grow * grow * (3 - 2 * grow)
@@ -214,14 +478,459 @@ def build_lock(h, g, bvh, scene, tol):
             c = geom.curl_centers(pos, S, N, lk.curl_turns, lk.curl_radius, lk.curl_tighten, lk.curl_start)
             T, S, N = geom.frames_transport(c, N[0])
         S2, N2 = geom.roll(S, N, tr + rot)
-        depth = _chisel_depth(lk, fr)
-        V, F = geom.tube(c, S2, N2, rad, prof, lk.cap_root, lk.cap_tip and depth is None, depth)
+        chisel = _chisel_depth(lk, gfr)
+        depth = yr * (chisel if chisel is not None else 1.0)
+        if snap is not None:
+            c = c.copy()
+            c[0], S2[0], N2[0], rad[0] = snap[1], snap[2], snap[3], snap[4]
+            depth[0] = snap[6]
+        if rows_only:
+            thick = rad * depth
+            rows = dict(fr=fr, fr_rows=fr * keep, gfr=gfr, pts=c, c=c, S2=S2, N2=N2, rad=rad, thick=thick,
+                        depth=depth, chisel=chisel is not None, prof=np.array(prof, dtype=float))
+            rows['snap'] = lambda r: (pos[r].copy(), c[r].copy(), S2[r].copy(), N2[r].copy(), float(rad[r]), N[r].copy(),
+                                      float(depth[r]))
+            return rows
+        V, F = geom.tube(c, S2, N2, rad, prof, lk.cap_root and snap is None, lk.cap_tip and chisel is None, depth)
         F = _tube_faces_outward(V, F, c, len(prof))
         add_tube(V, F, c, rad, prof)
     V = np.vstack(out_v)
     V, F, _t, C = geom.weld(V, out_f, tol, corners=out_c)
+    C, n = geom.flat_corners(V, F, C, island)
+    return V, F, C, n + 1
+
+
+def _lock_split(lines):
+    def split(state, node, r, dirs):
+        """Cut the cross-section across the way the lines leaving the fork part, into equal slices, one each."""
+        poly, _os, oe = state
+        R = node.rows
+        n = len(dirs)
+        if n == 1:
+            return [(poly, oe, _centroid(poly))]
+        S2, N2 = R['S2'][r], R['N2'][r]
+        rad, th = max(float(R['rad'][r]), 1e-9), max(float(R['thick'][r]), 1e-9)
+        d2 = [np.array([float(np.dot(d, S2)) / rad, float(np.dot(d, N2)) / th]) for d in dirs]
+        e = d2[1] - d2[0]
+        e = e / np.linalg.norm(e) if np.linalg.norm(e) > 1e-9 else np.array([1.0, 0.0])
+        order = np.argsort([float(np.dot(x, e)) for x in d2], kind='stable')
+        p = poly @ e
+        cuts = np.linspace(p.min(), p.max(), n + 1)
+        for j in range(1, n):
+            lines.append((e, float(cuts[j])))
+        out = [None] * n
+        for k, i in enumerate(order):
+            band = _clip(poly, e, None if k == 0 else cuts[k], None if k == n - 1 else cuts[k + 1])
+            if band is None:
+                band = poly
+            out[i] = (band, oe, _centroid(band))
+        return out
+    return split
+
+
+def _fork_rows(h, root, all_g, drawn, bvh, scene, tol, extra=None, clear=None):
+    """The lines of a fork with their rows. extra: guide uid -> fractions along it that need a row (fills);
+    clear: guide uid -> [(from, to)] fractions where only those rows are used."""
+    extra = extra or {}
+    clear = clear or {}
+
+    def rows_fn(g, ex, gs, sn):
+        ex = np.concatenate([np.asarray(ex, dtype=float), np.asarray(extra.get(g.uid, []), dtype=float)])
+        return build_lock(h, g, bvh, scene, tol, root, ex, gs, sn, rows_only=True, clear=clear.get(g.uid, ()))
+    return _fork_nodes(h, root, all_g, drawn, rows_fn)
+
+
+def _chain(prof, e):
+    """The run of cross-section corners facing direction e (profile units): at least two, in ring order."""
+    k = len(prof)
+    vals = np.asarray(prof, dtype=float) @ e
+    top = int(np.argmax(vals))
+    thr = vals.max() - 0.15 * (vals.max() - vals.min())
+    run = [top]
+    j = (top + 1) % k
+    while j != top and vals[j] >= thr and len(run) < k - 1:
+        run.append(j)
+        j = (j + 1) % k
+    j = (top - 1) % k
+    while j not in run and vals[j] >= thr and len(run) < k - 1:
+        run.insert(0, j)
+        j = (j - 1) % k
+    if len(run) < 2:
+        run = [(top - 1) % k, top, (top + 1) % k] if k >= 3 else list(range(k))
+    return run
+
+
+def _fork_mesh(nodes, lk, cut=None, edges=None, island=0):
+    """Tube pieces of a fork, not welded: (verts list, faces, corners, next island). cut: guide uid ->
+    [(key, rows, partner line point per row)] where a fill meets this curve: the faces there that face the
+    partner are left out, and the corners bordering that opening go to edges[key][row]."""
+    lines = []
+    prof0 = nodes[0].rows['prof']
+    spans = _plan(nodes[0], (prof0, np.zeros(2), np.zeros(2)), _lock_split(lines))
+    out_v, out_f, out_c, base = [], [], [], 0
+    opened = []                 # corners of the openings left for fills
+    for node, r0, r1, (poly, os_, oe), from_fork, to_fork in spans:
+        R = node.rows
+        sl = slice(r0, r1 + 1)
+        c, S2, N2, rad, thick = R['c'][sl], R['S2'][sl], R['N2'][sl], R['rad'][sl], R['thick'][sl]
+        depth = R['depth'][sl]
+        prof = _refine(poly, lines) if lines else poly
+        o = os_[None, :] + (oe - os_)[None, :] * _blend(c)[:, None]
+        cen = c - S2 * (o[:, 0] * rad)[:, None] - N2 * (o[:, 1] * thick)[:, None]
+        cap_root = lk.cap_root and r0 == 0 and not from_fork
+        cap_tip = lk.cap_tip and not R['chisel'] and not to_fork
+        V, F = geom.tube(cen, S2, N2, rad, prof, cap_root, cap_tip, depth)
+        pc = _centroid(prof)
+        mid = cen + S2 * (pc[0] * rad)[:, None] + N2 * (pc[1] * thick)[:, None]
+        F = _tube_faces_outward(V, F, mid, len(prof))
+        k = len(prof)
+        ring = np.linalg.norm(np.diff(np.vstack([prof, prof[:1]]), axis=0), axis=1)
+        u = np.concatenate([[0.0], np.cumsum(ring)]) * float(np.median(rad))
+        C = geom.grid_corners(F, k, True, u, geom.lengths_along(mid), island)
+        drop = set()
+        for key, rows, partner in (cut or {}).get(node.g.uid, []):
+            rs = sorted({int(r) for r in rows if r0 <= r <= r1})
+            if not rs:
+                continue
+            loc = np.array(rs) - r0
+            d = np.array([partner[r] for r in rs]) - mid[loc]
+            e2 = np.stack([(d * S2[loc]).sum(1) / np.maximum(rad[loc], 1e-9),
+                           (d * N2[loc]).sum(1) / np.maximum(rad[loc], 1e-9)], axis=1)
+            e2 = e2 / np.maximum(np.linalg.norm(e2, axis=1), 1e-12)[:, None]
+            e = e2.mean(0)
+            e = e / np.linalg.norm(e) if np.linalg.norm(e) > 1e-9 else np.array([1.0, 0.0])
+            chain = _chain(prof, e)
+            rings = V[:len(c) * k].reshape(len(c), k, 3)
+            for r, l in zip(rs, loc):
+                edges.setdefault(key, {}).setdefault((node.g.uid, r), rings[l, chain].copy())
+            rset = set(rs)
+            for r, l in zip(rs, loc):
+                if r + 1 in rset and r + 1 <= r1:
+                    for j in chain[:-1]:
+                        drop.add(int(l) * k + j)
+        if drop:
+            opened.extend(V[i] for d in drop for i in F[d])
+            keep = [i for i in range(len(F)) if i not in drop]
+            F = [F[i] for i in keep]
+            C = [C[i] for i in keep]
+        out_c.extend(C)
+        island += 1
+        out_v.append(V)
+        out_f.extend([[i + base for i in f] for f in F])
+        base += len(V)
+    if edges is not None:
+        edges.setdefault('opened', []).extend(opened)
+    return out_v, out_f, out_c, island
+
+
+def build_fork_lock(h, root, all_g, drawn, bvh, scene, tol):
+    """One lock for a curve and every arm growing from it (a single curve is a fork with no arms)."""
+    nodes = _fork_rows(h, root, all_g, drawn, bvh, scene, tol)
+    if not nodes:
+        return None
+    out_v, out_f, out_c, island = _fork_mesh(nodes, root.lock)
+    if not out_v:
+        return None
+    V, F, _t, C = geom.weld(np.vstack(out_v), out_f, tol, corners=out_c)
     C, _n = geom.flat_corners(V, F, C, island)
     return V, F, C
+
+
+def _u_frac(g, u):
+    """Arc-length fraction along g of the point position u (1.0 = second point; negative = the last point)."""
+    P = core.coords(g)
+    n = len(P)
+    u = n - 1 if u < 0 else min(float(u), n - 1)
+    pts, uu = geom.spline(P, 12)
+    if n == 2:
+        uu = uu * 1.0
+    s = geom.arclen(pts)
+    return float(np.interp(u, uu, s) / max(s[-1], 1e-12))
+
+
+def _fill_mesh(w, EA, EB, PA, PB, hint, island):
+    """The fill between two curves: a top and a bottom surface from the opening in one curve's mesh to the
+    opening in the other's, closed at both ends. EA, EB: the opening's corners per row; PA, PB: the curves' lines.
+    Returns (verts, faces, corners, next island)."""
+    n = len(PA)
+    seg = max(1, int(w.segments))
+    cols = seg + 1
+    mids = (PA + PB) * 0.5
+    T = geom.tangents(mids)
+    up = geom.unit(np.cross(T, PB - PA))
+    up[(up * hint).sum(1) < 0] *= -1
+    s = np.linspace(0, 1, cols)
+    bump = 4 * s * (1 - s)
+    top, bot, ca_all, cb_all = [], [], [], []
+    for k in range(n):
+        ca, cb = np.array(EA[k]), np.array(EB[k])
+        if np.dot(ca[0] - PA[k], up[k]) < np.dot(ca[-1] - PA[k], up[k]):
+            ca = ca[::-1]
+        if np.dot(cb[0] - PB[k], up[k]) < np.dot(cb[-1] - PB[k], up[k]):
+            cb = cb[::-1]
+        width = float(np.linalg.norm(cb[0] - ca[0]))
+        lift = ((w.bulge * width + w.offset) * bump)[:, None] * up[k][None, :]
+        top.append(ca[0] + (cb[0] - ca[0]) * s[:, None] + lift)
+        bot.append(ca[-1] + (cb[-1] - ca[-1]) * s[:, None] + lift)
+        ca_all.append(ca)
+        cb_all.append(cb)
+    top, bot = np.array(top), np.array(bot)
+    grid = [[k * cols + c, k * cols + c + 1, (k + 1) * cols + c + 1, (k + 1) * cols + c]
+            for k in range(n - 1) for c in range(seg)]
+    v = geom.lengths_along(mids)
+    u = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(top.mean(0), axis=0), axis=1))])
+    m = (n - 1) // 2 * seg + seg // 2
+
+    def facing(Vs, F, want):
+        if F and float(np.dot(geom.face_normal(Vs, F[min(m, len(F) - 1)]), want)) < 0:
+            return [list(reversed(f)) for f in F]
+        return F
+    Ft = facing(top.reshape(-1, 3), grid, up[n // 2])
+    Fb = facing(bot.reshape(-1, 3), grid, -up[n // 2])
+    Ct = geom.grid_corners(Ft, cols, False, u, v, island)
+    Cb = geom.grid_corners(Fb, cols, False, u, v, island + 1)
+    V = [top.reshape(-1, 3), bot.reshape(-1, 3)]
+    nb = n * cols
+    F = Ft + [[i + nb for i in f] for f in Fb]
+    C = Ct + Cb
+    base = 2 * nb
+    for k, out in ((0, -T[0]), (n - 1, T[-1])):
+        ia = list(range(base, base + len(ca_all[k]) - 2))
+        V.append(ca_all[k][1:-1].reshape(-1, 3))
+        base += len(ia)
+        ib = list(range(base, base + len(cb_all[k]) - 2))
+        V.append(cb_all[k][1:-1].reshape(-1, 3))
+        base += len(ib)
+        f = ([k * cols + c for c in range(cols)] + ib + [nb + k * cols + c for c in reversed(range(cols))]
+             + list(reversed(ia)))
+        Vall = np.vstack(V)
+        if float(np.dot(geom.face_normal(Vall, f), out)) < 0:
+            f = list(reversed(f))
+        F.append(f)
+        C.append(None)
+    return np.vstack(V), F, C, island + 2
+
+
+def fill_path(w, side):
+    """One side of a fill as [(guide uid, from point, to point)]: it can run on through a split or a branch."""
+    txt = w.pa if side == 0 else w.pb
+    out = []
+    for part in (txt or '').split(';'):
+        x = part.split(',')
+        if len(x) == 3:
+            out.append((int(x[0]), float(x[1]), float(x[2])))
+    if not out:
+        out = [(w.a, w.ua0, w.ua1)] if side == 0 else [(w.b, w.ub0, w.ub1)]
+    return out
+
+
+def path_text(path):
+    return ';'.join(f'{u},{a:g},{b:g}' for u, a, b in path)
+
+
+def _side(gm, path):
+    """Fractions along each guide of a fill's side, and where each piece starts along the whole side (0..1)."""
+    segs = []
+    for uid, u0, u1 in path:
+        if uid not in gm:
+            return None
+        g = gm[uid]
+        L = float(geom.arclen(geom.spline(core.coords(g), 12)[0])[-1])
+        f0, f1 = _u_frac(g, u0), _u_frac(g, u1)
+        segs.append([uid, f0, f1, abs(f1 - f0) * L])
+    total = sum(x[3] for x in segs)
+    if total < 1e-9:
+        return None
+    at = 0.0
+    for x in segs:
+        x.append(at / total)
+        at += x[3]
+        x.append(at / total)
+    return segs          # uid, f0, f1, length, t0, t1
+
+
+def _side_t(segs, nodes):
+    """Where the rows of each piece fall along the whole side."""
+    out = []
+    for uid, f0, f1, L, t0, t1 in segs:
+        if L <= 0 or uid not in nodes:
+            continue
+        fr = nodes[uid][1].rows['fr_rows']
+        lo, hi = min(f0, f1), max(f0, f1)
+        fr = fr[(fr > lo) & (fr < hi)]
+        out.extend(t0 + (fr - f0) / (f1 - f0) * (t1 - t0))
+    out.extend(x[4] for x in segs)
+    return out
+
+
+def _side_at(segs, t):
+    """(guide uid, fraction along it) at t along the whole side."""
+    for uid, f0, f1, L, t0, t1 in segs:
+        if t <= t1 + 1e-9 or uid == segs[-1][0]:
+            if t1 - t0 < 1e-12:
+                continue
+            return uid, f0 + (f1 - f0) * min(max((t - t0) / (t1 - t0), 0.0), 1.0)
+    return segs[-1][0], segs[-1][2]
+
+
+def _build_fills(h, gm, all_g, drawn, bvh, scene, tol, emit):
+    """Curves joined by fills, each joined set as one mesh. Returns the uids of the curves built here."""
+    roots_of = {u: core.root_of(h, gm[u], all_g).uid for u in gm}
+    plans = []
+    for w in h.walls:
+        sides = [_side(gm, fill_path(w, 0)), _side(gm, fill_path(w, 1))]
+        if sides[0] is None or sides[1] is None:
+            continue
+        fams = {roots_of[x[0]] for sd in sides for x in sd}
+        if any(gm[f].lock.braid for f in fams):
+            continue
+        plans.append([w, sides, fams, None])
+    if not plans:
+        return set()
+    fams = sorted(set().union(*[p[2] for p in plans]))
+
+    def node_map(extra, clear=None):
+        out = {}
+        for f in fams:
+            for nd in _fork_rows(h, gm[f], all_g, drawn, bvh, scene, tol, extra, clear) or []:
+                out[nd.g.uid] = (f, nd)
+        return out
+    first = node_map(None)
+    extra, clear = {}, {}
+    for p in plans:
+        w, sides, _f, _ = p
+        # one set of rows for both curves along the fill, evenly spaced, as many as the curve with more had there,
+        # plus a row wherever a split or branch leaves
+        n = max(len(_side_t(sd, first)) - len(sd) for sd in sides)
+        even = np.linspace(0, 1, max(n, 1) + 2)
+        forks = [x[4] for sd in sides for x in sd[1:]]      # where a side turns into a split or branch
+        for sd in sides:
+            for uid, f0, f1, L, t0, t1 in sd:
+                if uid not in first or abs(f1 - f0) < 1e-9:
+                    continue
+                for _a, fa in _arms(h, gm[uid], all_g, drawn):
+                    if min(f0, f1) < fa < max(f0, f1):
+                        forks.append(t0 + (fa - f0) / (f1 - f0) * (t1 - t0))
+                clear.setdefault(uid, []).append((min(f0, f1), max(f0, f1)))
+        for tf in forks:
+            # the even row nearest a fork moves onto it, so rows stay evenly spaced
+            j = int(np.argmin(np.abs(even[1:-1] - tf))) + 1 if len(even) > 2 else None
+            if j is not None:
+                even[j] = tf
+            else:
+                even = np.append(even, tf)
+        T = _merge_rows(np.clip(even, 0, 1), 1e-6)
+        if len(T) < 2:
+            continue
+        p[3] = T
+        for sd in sides:
+            for t in T:
+                uid, f = _side_at(sd, t)
+                extra.setdefault(uid, []).append(f)
+    nodes = node_map(extra, clear)
+    cut, edges, fill_parts = {}, {}, []
+    for i, (w, sides, _f, T) in enumerate(plans):
+        if T is None:
+            continue
+        rows = []
+        for sd in sides:
+            rr = []
+            for t in T:
+                uid, f = _side_at(sd, t)
+                if uid not in nodes:
+                    rr = None
+                    break
+                R = nodes[uid][1].rows
+                rr.append((uid, int(np.argmin(np.abs(R['fr_rows'] - f)))))
+            rows.append(rr)
+        if rows[0] is None or rows[1] is None:
+            continue
+        P = [np.array([nodes[u][1].rows['c'][r] for u, r in rr]) for rr in rows]
+        for side in (0, 1):
+            by = {}
+            for k, (u, r) in enumerate(rows[side]):
+                by.setdefault(u, {})[r] = P[1 - side][k]
+                if k and rows[side][k - 1][0] != u:
+                    # the side turns into a split or branch here: open that line's mesh from its first row too
+                    seg = next(x for x in sides[side] if x[0] == u)
+                    R = nodes[u][1].rows
+                    by[u][int(np.argmin(np.abs(R['fr_rows'] - seg[1])))] = P[1 - side][k - 1]
+            for u, partner in by.items():
+                cut.setdefault(u, []).append(((i, side), list(partner), partner))
+        fill_parts.append((i, w, rows, P))
+    # joined sets of curves
+    parent = {f: f for f in fams}
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+    for _i, w, rows, _P in fill_parts:
+        us = [roots_of[u] for rr in rows for u, _r in rr]
+        for u in us[1:]:
+            parent[find(us[0])] = find(u)
+    built = set()
+    for comp in {find(f) for f in fams}:
+        members = [f for f in fams if find(f) == comp]
+        out_v, out_f, out_c, base, island = [], [], [], 0, 0
+        for f in members:
+            fn = [nd for _u, (ff, nd) in nodes.items() if ff == f]
+            fn.sort(key=lambda nd: 0 if nd.g.uid == f else 1)
+            if not gm[f].lock.use_profile:
+                for nd in fn:
+                    for key, rows, _p in cut.get(nd.g.uid, []):
+                        for r in rows:
+                            edges.setdefault(key, {})[(nd.g.uid, r)] = nd.rows['c'][r][None, :].copy()
+                continue
+            vs, fs, cs, island = _fork_mesh(fn, gm[f].lock, cut, edges, island)
+            for V in vs:
+                out_v.append(V)
+            out_f.extend([[i + base for i in x] for x in fs])
+            out_c.extend(cs)
+            base += sum(len(V) for V in vs)
+        for i, w, rows, P in fill_parts:
+            if find(roots_of[rows[0][0][0]]) != comp or (i, 0) not in edges or (i, 1) not in edges:
+                continue
+            EA = [edges[(i, 0)].get(x) for x in rows[0]]
+            EB = [edges[(i, 1)].get(x) for x in rows[1]]
+            if any(e is None for e in EA + EB):
+                continue
+            NA = np.array([nodes[u][1].rows['N2'][r] for u, r in rows[0]])
+            NB = np.array([nodes[u][1].rows['N2'][r] for u, r in rows[1]])
+            V, F, C, island = _fill_mesh(w, EA, EB, P[0], P[1], NA + NB, island)
+            out_v.append(V)
+            out_f.extend([[j + base for j in x] for x in F])
+            out_c.extend(C)
+            base += len(V)
+        built.update(members)
+        if not out_v:
+            continue
+        V, F, _t, C = geom.weld(np.vstack(out_v), out_f, tol, corners=out_c)
+        # where a curve's mesh divides inside a fill, the opening and the fill can leave small gaps: close them
+        near = {tuple(x) for x in np.round(np.array(edges.get('opened', [])).reshape(-1, 3)
+                                            / max(tol, 1e-12)).astype(np.int64)}
+        q = np.round(V / max(tol, 1e-12)).astype(np.int64)
+        count = {}
+        for f in F:
+            for i in range(len(f)):
+                e = frozenset((f[i], f[(i + 1) % len(f)]))
+                count[e] = count.get(e, 0) + 1
+        for loop in geom.boundary_loops(F):
+            ring = [frozenset((loop[i], loop[(i + 1) % len(loop)])) for i in range(len(loop))]
+            if all(count.get(e, 0) == 1 for e in ring) and any(tuple(q[i]) in near for i in loop):
+                F.append(list(reversed(loop)))
+                C.append(None)
+        used = sorted({i for f in F for i in f})
+        if len(used) < len(V):
+            remap = np.full(len(V), -1)
+            remap[used] = np.arange(len(used))
+            V = V[used]
+            F = [[int(remap[i]) for i in f] for f in F]
+        C, _n = geom.flat_corners(V, F, C, island)
+        if F:
+            emit(V, F, C, gm[members[0]])
+    return built
 
 
 def build_curves(h, bvh, scene, tol):
@@ -238,79 +947,23 @@ def build_curves(h, bvh, scene, tol):
             V, F, _t, C = geom.weld(np.vstack([V, Vm]), F + [[i + len(V) for i in f] for f in Fm], tol, corners=C + Cm)
         pieces.append((V, F, C, group_index.get(guide.group, 0)))
 
-    # locks made of walls: every set of curves joined by walls shares its edge loops
-    walls = [w for w in h.walls if w.a in gm and w.b in gm and w.a != w.b]
-    parent = {}
-
-    def find(x):
-        parent.setdefault(x, x)
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
-    for w in walls:
-        parent[find(w.a)] = find(w.b)
-    comps = {}
-    for w in walls:
-        comps.setdefault(find(w.a), []).append(w)
-    for ws in comps.values():
-        uids = []
-        for w in ws:
-            for u in (w.a, w.b):
-                if u not in uids:
-                    uids.append(u)
-        dense = {u: geom.spline(core.coords(gm[u]), 12)[0] for u in uids}
-        even = np.linspace(0, 1, 33)
-        mean = np.mean([geom.resample(dense[u], even)[0] for u in uids], axis=0)
-        fr = geom.row_fractions(mean, h.loop_step, h.deviation)
-        rows = {u: core.lift(h, bvh, geom.resample(dense[u], fr)[0]) for u in uids}
-        center = np.mean([rows[u] for u in uids], axis=0)
-        m = len(fr)
-        out_v, out_f, out_t, out_c, base = [], [], [], [], 0
-        along = geom.lengths_along(np.mean([rows[u] for u in uids], axis=0))
-        across = 0.0
-        for w in ws:
-            A, B = rows[w.a], rows[w.b]
-            mid = (A + B) * 0.5
-            ref = mid - center
-            if len(uids) < 3 or float(np.linalg.norm(ref, axis=1).mean()) < 1e-6:
-                ref = core.outward(bvh, mid)
-            nrm = geom.unit(np.cross(geom.tangents(mid), B - A))
-            if float((nrm * ref).sum()) < 0:
-                nrm = -nrm
-            V, F, k = geom.wall_grid(A, B, nrm, w.segments, w.bulge, w.offset)
-            r = (m - 1) // 2
-            f = F[min(r, m - 2) * w.segments]
-            if float(np.dot(geom.face_normal(V, f), nrm[r])) < 0:
-                F = [list(reversed(x)) for x in F]
-            tags = np.full(len(V), -1)
-            tags[:k] = 0
-            tags[-k:] = 1
-            G = V.reshape(m, k, 3)
-            step = np.linalg.norm(np.diff(G, axis=1), axis=2).mean(0)
-            u = across + np.concatenate([[0.0], np.cumsum(step)])
-            across = float(u[-1])
-            out_c.extend(geom.grid_corners(F, k, False, u, along, 0))
-            out_v.append(V)
-            out_t.append(tags)
-            out_f += [[i + base for i in f] for f in F]
-            base += len(V)
-        V, F, tags, C = geom.weld(np.vstack(out_v), out_f, tol, np.concatenate(out_t), corners=out_c)
-        want = ([0] if h.cap_roots else []) + ([1] if h.cap_tips else [])
-        if want and F:
-            n0 = len(F)
-            V, F, tags = geom.cap_loops(V, F, tags, want)
-            C = C + [None] * (len(F) - n0)
-        C, _n = geom.flat_corners(V, F, C, 0)
-        if F:
-            emit(V, F, C, gm[ws[0].a])
-
-    for g in gm.values():
-        if g.lock.use_profile:
-            res = build_lock(h, g, bvh, scene, tol)
-            if res is not None and res[1]:
-                emit(res[0], res[1], res[2], g)
+    drawn = set(gm)
+    all_g, roots = _families(h, drawn)
+    filled = _build_fills(h, gm, all_g, drawn, bvh, scene, tol, emit)
+    for root in roots:
+        if not root.lock.use_profile or root.uid in filled:
+            continue
+        if root.lock.braid:
+            # a braid is not divided at a fork: each line of it is its own braid
+            for x in [root] + [x for x in h.guides if x.uid in drawn and x.uid != root.uid
+                               and core.root_of(h, x, all_g).uid == root.uid]:
+                res = build_lock(h, x, bvh, scene, tol, root)
+                if res is not None and res[1]:
+                    emit(res[0], res[1], res[2], root)
+            continue
+        res = build_fork_lock(h, root, all_g, drawn, bvh, scene, tol)
+        if res is not None and res[1]:
+            emit(res[0], res[1], res[2], root)
     return pieces
 
 
@@ -383,7 +1036,7 @@ def pieces_for(ob):
     bvh = core.head_bvh(h.head)
     tol = core.head_size(h.head) * 1e-5
     if h.mode == 'CARDS':
-        return build_cards(h, bvh)
+        return build_cards(h, bvh, tol)
     return build_curves(h, bvh, bpy.context.scene, tol)
 
 

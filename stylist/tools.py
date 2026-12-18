@@ -8,26 +8,36 @@ from . import words, core
 # Shortcuts shared by every Stylist tool. Also listed in the sidebar's Shortcuts panel (ui.py).
 COMMON = (
     ('stylist.move', {'type': 'G', 'value': 'PRESS'}, None),
+    ('stylist.rotate', {'type': 'R', 'value': 'PRESS'}, None),
+    ('stylist.resize', {'type': 'S', 'value': 'PRESS'}, None),
+    ('stylist.wall_add', {'type': 'F', 'value': 'PRESS'}, None),
+    ('stylist.scale', {'type': 'S', 'value': 'PRESS', 'alt': True}, None),
     ('stylist.extend', {'type': 'E', 'value': 'PRESS'}, None),
     ('stylist.duplicate', {'type': 'D', 'value': 'PRESS', 'shift': True}, None),
     ('stylist.delete', {'type': 'X', 'value': 'PRESS'}, None),
     ('stylist.delete', {'type': 'DEL', 'value': 'PRESS'}, None),
     ('stylist.select_all', {'type': 'A', 'value': 'PRESS'}, None),
     ('stylist.select_linked', {'type': 'L', 'value': 'PRESS'}, None),
-    ('stylist.weld', {'type': 'M', 'value': 'PRESS'}, None),
+    ('stylist.merge', {'type': 'M', 'value': 'PRESS'}, None),
+    ('stylist.split_end', {'type': 'Y', 'value': 'PRESS'}, None),
     ('stylist.subdivide', {'type': 'W', 'value': 'PRESS'}, None),
 )
 
 SHORTCUTS = [
     ('Select tool', [('Click', 'Select a point or a guide'), ('Shift Click', 'Add to the selection'),
-                     ('Drag a point', 'Move it'), ('Drag empty space', 'Box select'), ('Double-click', 'Select the whole guide')]),
+                     ('Drag', 'Box select'), ('Double-click', 'Select the whole guide')]),
     ('Draw tool', [('Click', 'Place points, root first'), ('Drag', 'Draw freehand'), ('Enter / Right-click', 'Finish the guide'),
                    ('Backspace', 'Remove the last point'), ('Esc', 'Cancel')]),
     ('Scissors tool', [('Drag', 'Cut the guides the line crosses'), ('Ctrl Drag', 'Cut and delete the tip side')]),
     ('Brush tool', [('Drag', 'Push points'), ('[ and ]', 'Brush size')]),
-    ('Any Stylist tool', [('G', 'Move selected points'), ('Ctrl while moving', 'Keep points on the head'), ('E', 'Extend from the tip'),
+    ('Any Stylist tool', [('G', 'Move selected points'), ('G G', 'Slide selected points along their curve'), ('X / Y / Z while moving', 'Move along that axis (again: local)'),
+                          ('Ctrl while moving', 'Keep points on the head'), ('R', 'Rotate selected points (X / Y / Z: axis); one point: turn the mesh there'),
+                          ('S', 'Scale selected points (X / Y / Z: axis); one point: the mesh there (X / Y)'),
+                          ('Alt S', 'Scale the mesh at selected points (X: width, Y: thickness)'),
+                          ('F', 'Fill between the selected points of two hair curves'), ('E', 'Extend from the tip'),
+                          ('E on a middle point', 'Branch from it'), ('Y', 'Split the tip into two'),
                           ('Shift D', 'Duplicate'), ('X / Delete', 'Delete'), ('A', 'Select all / none'),
-                          ('L', 'Select whole guide'), ('M', 'Weld points'), ('W', 'Add points between selected')]),
+                          ('L', 'Select whole guide'), ('M', 'Merge points'), ('W', 'Add points between selected')]),
 ]
 
 

@@ -54,6 +54,7 @@ def _collect(ob):
     bvh = core.head_bvh(h.head)
     lines, points = [], []
     sel_pts, pts, roots, tips = [], [], [], []
+    gm = core.guide_map(h)
     for grp in h.groups:
         if not grp.visible:
             continue
@@ -74,9 +75,12 @@ def _collect(ob):
                 m = d.copy()
                 m[:, 0] *= -1
                 ghost += _lines(m)
+            arm = core.is_arm(g, gm)
             for i, p in enumerate(g.points):
+                if arm and i == 0:
+                    continue        # an arm's first point is its parent's point
                 (sel_pts if p.select else pts).append(tuple(p.co))
-            if len(P) > 1:
+            if len(P) > 1 and not arm:
                 roots.append(tuple(P[0]))
                 tips.append(tuple(P[-1]))
         if plain:

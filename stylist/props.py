@@ -6,6 +6,60 @@ from bpy.props import (BoolProperty, CollectionProperty, EnumProperty, FloatProp
 from bpy.types import PropertyGroup
 
 from . import geom
+from .texture import LOOK_ITEMS
+
+
+def _look_index(h, c):
+    """Index of the look a card shows."""
+    nv = len(h.variants)
+    return c.variant - 1 if 1 <= c.variant <= nv else 0
+
+
+def _look_get(self):
+    h = self.id_data.stylist
+    if not h.variants:
+        return 0
+    v = h.variants[_look_index(h, self)]
+    key = v.preset or v.name.upper()
+    keys = [k for k, _n, _d in LOOK_ITEMS]
+    return keys.index(key) if key in keys else 0
+
+
+def _look_set(self, value):
+    """Give this card a look: the strand texture's look of that name, added to the texture if missing."""
+    from . import texture_ops
+    ob = self.id_data
+    h = ob.stylist
+    key = LOOK_ITEMS[value][0]
+    idx = next((i for i, v in enumerate(h.variants) if v.preset == key or (not v.preset and v.name.upper() == key)), None)
+    if idx is None:
+        like = h.variants[h.active_variant] if h.variants and h.active_variant < len(h.variants) else None
+        texture_ops.add_variant(h, key, like)
+        idx = len(h.variants) - 1
+        _dirty_tex[ob.name] = True
+    self.variant = idx + 1
+    _dirty_mesh.add(ob.name)
+    _schedule(0.05)
+
+
+def _card_index_get(self):
+    return next((i for i, g in enumerate(self.guides) if g.uid == self.active_guide), -1)
+
+
+def _card_index_set(self, value):
+    """Clicking a card in the list selects that card."""
+    from . import core
+    if not 0 <= value < len(self.guides):
+        return
+    g = core.root_of(self, self.guides[value])
+    core.deselect_all(self)
+    for x in core.family(self, g):
+        for p in x.points:
+            p.select = True
+    self.active_guide = g.uid
+    for win in bpy.context.window_manager.windows:
+        for area in win.screen.areas:
+            area.tag_redraw()
 
 _dirty_mesh = set()
 _dirty_tex = {}
@@ -81,11 +135,15 @@ def profile_items(self, context):
 
 class StylistPoint(PropertyGroup):
     co: FloatVectorProperty(name='Position', size=3, subtype='XYZ', description='Position of the point, in the head\'s own space')
-    width: FloatProperty(name='Width', default=1.0, min=0.0, soft_max=3.0, update=tag_mesh,
-                         description='Width of the lock or card at this point, as a multiple of its normal width')
+    width: FloatProperty(name='Scale X', default=1.0, update=tag_mesh,
+                         description="Width of the curve's mesh at this point, as a multiple of its overall width")
+    scale_y: FloatProperty(name='Scale Y', default=1.0, update=tag_mesh,
+                           description="Thickness of the curve's mesh at this point, as a multiple of its overall thickness")
     tilt: FloatProperty(name='Tilt', default=0.0, subtype='ANGLE', update=tag_mesh,
                         description='Rotation of the lock or card around its line at this point')
     select: BoolProperty(name='Selected')
+    order: IntProperty(default=0, options={'HIDDEN'},
+                       description='When this point was picked, so merging knows which point was selected first or last')
 
 
 class StylistLockSettings(PropertyGroup):
@@ -108,12 +166,6 @@ class StylistLockSettings(PropertyGroup):
         ('CHISEL', 'Chisel', 'The lock keeps its full width and flattens to a single straight edge at the end')])
     tip_length: FloatProperty(name='Tip Length', default=0.25, min=0.01, max=1.0, subtype='FACTOR', update=tag_mesh,
                               description='How much of the lock the pointed tip takes up')
-    rot_root: FloatProperty(name='Root Rotation', default=0.0, subtype='ANGLE', update=tag_mesh,
-                            description='Turn the cross-section around the curve at the root')
-    rot_mid: FloatProperty(name='Middle Rotation', default=0.0, subtype='ANGLE', update=tag_mesh,
-                           description='Turn the cross-section around the curve in the middle')
-    rot_end: FloatProperty(name='End Rotation', default=0.0, subtype='ANGLE', update=tag_mesh,
-                           description='Turn the cross-section around the curve at the tip')
     cap_root: BoolProperty(name='Cap Root', default=True, update=tag_mesh, description='Close the hole at the root of the lock')
     cap_tip: BoolProperty(name='Cap Tip', default=True, update=tag_mesh, description='Close the hole at the tip of a blunt lock')
     curl_turns: FloatProperty(name='Turns', default=3.0, min=0.0, soft_max=12.0, update=tag_mesh, description='Number of turns of the spiral')
@@ -122,8 +174,6 @@ class StylistLockSettings(PropertyGroup):
                                 description='Make the spiral smaller and closer together towards the tip')
     curl_start: FloatProperty(name='Start', default=0.1, min=0.0, max=0.9, subtype='FACTOR', update=tag_mesh,
                               description='Where along the lock the curl begins')
-    twist: FloatProperty(name='Twist', default=0.0, subtype='ANGLE', update=tag_mesh,
-                         description='Turn the lock around its curve by this much from root to tip')
     noise: FloatProperty(name='Noise', default=0.0, min=0.0, subtype='DISTANCE', update=tag_mesh,
                          description='Push the lock off its curve in an uneven, natural way by up to this distance')
     noise_scale: FloatProperty(name='Noise Detail', default=2.0, min=0.1, soft_max=10.0, update=tag_mesh,
@@ -173,27 +223,40 @@ class StylistCardSettings(PropertyGroup):
     twist: FloatProperty(name='Twist', default=0.0, subtype='ANGLE', update=tag_mesh,
                          description='Turn the card by this much between root and tip')
     variant: IntProperty(name='Variant', default=0, min=0, max=64, update=tag_mesh,
-                         description='Which lock of the strand texture this card shows. 0 picks one at random; 1 is the first variant')
+                         description='Which look of the strand texture this card shows. 0 uses the first look; 1 is the first')
     flip: BoolProperty(name='Flip', default=False, update=tag_mesh, description='Mirror the texture left to right on this card')
+    look: EnumProperty(name='Look', items=LOOK_ITEMS, get=_look_get, set=_look_set, description='The look this card shows')
 
 
 class StylistGuide(PropertyGroup):
     uid: IntProperty()
     group: IntProperty()
+    # an arm of a forked curve (a split end or a branch) grows from a point of its parent: its first point sits on
+    # that point. 0 for a curve of its own. The whole fork is one curve and one piece of mesh, with the root's settings
+    parent: IntProperty(default=0)
     points: CollectionProperty(type=StylistPoint)
     lock: PointerProperty(type=StylistLockSettings)
     card: PointerProperty(type=StylistCardSettings)
 
 
 class StylistWall(PropertyGroup):
+    """A fill between two hair curves, from point ua0 to ua1 on curve a and ub0 to ub1 on curve b (point
+    positions along each curve: 1.0 is the second point; -1 is the last point). ub0 pairs with ua0."""
     a: IntProperty()
     b: IntProperty()
+    ua0: FloatProperty(default=0.0, options={'HIDDEN'}, update=tag_mesh)
+    ua1: FloatProperty(default=-1.0, options={'HIDDEN'}, update=tag_mesh)
+    ub0: FloatProperty(default=0.0, options={'HIDDEN'}, update=tag_mesh)
+    ub1: FloatProperty(default=-1.0, options={'HIDDEN'}, update=tag_mesh)
+    # each side as 'uid,from,to;uid,from,to': a side can run on into a split or a branch (empty: a/ua0/ua1)
+    pa: StringProperty(default='', options={'HIDDEN'}, update=tag_mesh)
+    pb: StringProperty(default='', options={'HIDDEN'}, update=tag_mesh)
     select: BoolProperty(default=False)
-    segments: IntProperty(name='Segments', default=2, min=1, max=32, update=tag_mesh, description='Number of quads across the connection')
+    segments: IntProperty(name='Segments', default=2, min=1, max=32, update=tag_mesh, description='Number of quads across the fill')
     bulge: FloatProperty(name='Bulge', default=0.15, soft_min=-1.0, soft_max=1.0, update=tag_mesh,
-                         description='How far the middle of the connection pushes out, as a fraction of its width. Negative pushes in')
+                         description='How far the middle of the fill pushes out, as a fraction of its width. Negative pushes in')
     offset: FloatProperty(name='Offset', default=0.0, subtype='DISTANCE', update=tag_mesh,
-                          description='Move the inside of the connection out or in by a fixed distance')
+                          description='Move the middle of the fill out or in by a fixed distance')
 
 
 class StylistGroup(PropertyGroup):
@@ -208,6 +271,7 @@ class StylistGroup(PropertyGroup):
 
 
 class StylistVariant(PropertyGroup):
+    preset: StringProperty(default='', options={'HIDDEN'})     # the preset this look started from
     count: IntProperty(name='Strand Count', default=120, min=1, max=2000, update=tag_texture, description='Number of strands in the lock')
     length: FloatProperty(name='Length', default=0.95, min=0.05, max=1.0, subtype='FACTOR', update=tag_texture,
                           description='Length of the strands, as a fraction of the texture height')
@@ -223,10 +287,10 @@ class StylistVariant(PropertyGroup):
                              description='How far strands swing from side to side')
     wave_frequency: FloatProperty(name='Wave Frequency', default=2.0, min=0.1, max=30.0, update=tag_texture,
                                   description='Number of waves along a full-length strand')
-    clump: FloatProperty(name='Clump', default=0.5, min=0.0, max=1.0, subtype='FACTOR', update=tag_texture,
+    clump: FloatProperty(name='Clump', default=0.0, min=0.0, max=1.0, subtype='FACTOR', update=tag_texture,
                          description='How strongly strands gather into bunches towards the tip')
     clump_count: IntProperty(name='Clumps', default=4, min=1, max=40, update=tag_texture, description='Number of bunches the strands gather into')
-    frizz: FloatProperty(name='Frizz', default=0.1, min=0.0, max=1.0, subtype='FACTOR', update=tag_texture,
+    frizz: FloatProperty(name='Frizz', default=0.0, min=0.0, max=1.0, subtype='FACTOR', update=tag_texture,
                          description='Small random kinks along each strand')
     flyaways: FloatProperty(name='Flyaways', default=0.05, min=0.0, max=1.0, subtype='FACTOR', update=tag_texture,
                             description='Share of strands that stray away from the lock')
@@ -267,6 +331,7 @@ class StylistHair(PropertyGroup):
     groups: CollectionProperty(type=StylistGroup)
     active_group: IntProperty(name='Active Group', default=0, description='New lines you draw go into this group')
     active_guide: IntProperty(default=-1)
+    card_index: IntProperty(name='Card', get=_card_index_get, set=_card_index_set)
     next_uid: IntProperty(default=1)
     surface_offset: FloatProperty(name='Surface Offset', default=0.005, min=0.0, subtype='DISTANCE',
                                   description='How far above the head new points are placed')
@@ -287,8 +352,6 @@ class StylistHair(PropertyGroup):
                              description='Distance between edge loops along a lock. Larger means fewer polygons')
     deviation: FloatProperty(name='Deviation', default=0.0, min=0.0, max=1.5708, subtype='ANGLE', update=tag_mesh,
                              description='Add an extra edge loop for every this much of bend in the curve. 0 turns it off')
-    cap_roots: BoolProperty(name='Close Hair Roots', default=True, update=tag_mesh, description='Close the root end of hair made from connected curves')
-    cap_tips: BoolProperty(name='Close Hair Tips', default=True, update=tag_mesh, description='Close the tip end of hair made from connected curves')
     smooth: BoolProperty(name='Smooth Shading', default=True, update=tag_mesh, description='Shade the hair smooth')
     # hair cards
     card_defaults: PointerProperty(type=StylistCardSettings)
