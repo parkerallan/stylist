@@ -87,12 +87,17 @@ def _flush():
             except Exception:
                 import traceback
                 traceback.print_exc()
-    return None
+    return 0.3 if _dirty_mesh else None
 
 
 def _schedule(delay=0.0):
     if not bpy.app.timers.is_registered(_flush):
         bpy.app.timers.register(_flush, first_interval=delay)
+
+
+def rebuild_later(ob):
+    _dirty_mesh.add(ob.name)
+    _schedule(0.3)
 
 
 def tag_mesh(self, context):
@@ -341,6 +346,8 @@ class StylistHair(PropertyGroup):
     show_mesh: BoolProperty(name='Show Hair', default=True, update=tag_mesh, description='Show the hair itself; turn off to see only the lines you drew')
     tri_count: IntProperty(default=0)
     # curve hair
+    mesh_notes: StringProperty(options={'HIDDEN'}, description='What keep.py needs to notice and keep edits of the mesh')
+    mesh_hidden: PointerProperty(type=bpy.types.Mesh, options={'HIDDEN'}, description='Edited mesh of hair that is hidden')
     lock_defaults: PointerProperty(type=StylistLockSettings)
     has_uv: BoolProperty(name='Has UVs', default=False,
                          description='The curve hair has UVs from Generate UVs; any edit clears them')
@@ -385,6 +392,8 @@ class StylistScene(PropertyGroup):
     active_profile: IntProperty(default=0)
     simplify: FloatProperty(name='Simplify', default=50.0, min=1.0, max=100.0,
                             description='How much a freehand stroke is simplified. Higher gives fewer points and a smoother line')
+    snap: BoolProperty(name='Snap', default=False,
+                       description='Join each hair curve you draw to the curves right beside it, as one mesh')
     brush_size: IntProperty(name='Size', default=60, min=5, max=500, subtype='PIXEL', description='Radius of the brush on screen')
     brush_strength: FloatProperty(name='Strength', default=1.0, min=0.0, max=1.0, subtype='FACTOR', description='How strongly the brush moves points')
     brush_front_only: BoolProperty(name='Front Only', default=True, description='Only move points that are not hidden behind the head')

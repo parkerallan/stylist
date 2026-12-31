@@ -2,6 +2,7 @@
 """The Stylist tab of the 3D viewport sidebar."""
 import bpy
 from bpy.types import Panel, UIList
+from bl_ui.space_toolsystem_common import ToolSelectPanelHelper
 
 from . import words, core, tools
 from .ops_hair import active_guide, selected_walls
@@ -60,6 +61,11 @@ class STYLIST_PT_main(_Panel):
     def draw(self, context):
         layout = self.layout
         st = context.scene.stylist
+        active = _active_tool(context)
+        grid = layout.grid_flow(row_major=True, columns=2, even_columns=True, align=True)
+        for t in tools.TOOLS:
+            grid.operator('wm.tool_set_by_id', text=t.bl_label.replace('Stylist ', ''), depress=t.bl_idname == active,
+                          icon_value=ToolSelectPanelHelper._icon_value_from_icon_handle(t.bl_icon)).name = t.bl_idname
         col = layout.column(align=True)
         col.prop(st, 'head')
         col.operator('stylist.set_head', icon='USER')
@@ -82,7 +88,33 @@ class STYLIST_PT_main(_Panel):
         box.prop(h, 'surface_offset')
         box.prop(h, 'keep_above')
         box.operator('stylist.rebuild', icon='FILE_REFRESH')
-        layout.label(text='Pick a Stylist tool from the toolbar (T)', icon='TOOL_SETTINGS')
+
+
+# the settings of each tool, shown while that tool is active
+TOOL_SETTINGS = {
+    'stylist.tool_select': ('slide',),
+    'stylist.tool_draw': ('simplify',),
+    'stylist.tool_scissors': ('scissors_delete',),
+    'stylist.tool_brush': ('brush_size', 'brush_strength', 'brush_front_only', 'slide'),
+}
+
+
+def _active_tool(context):
+    tool = context.workspace.tools.from_space_view3d_mode('OBJECT', create=False) if context.workspace else None
+    return tool.idname if tool is not None else ''
+
+
+class STYLIST_PT_tool(_Panel):
+    bl_label = 'Tool Settings'
+
+    @classmethod
+    def poll(cls, context):
+        return core.get_hair(context) is not None and _active_tool(context) in TOOL_SETTINGS
+
+    def draw(self, context):
+        col = self.layout.column()
+        for name in TOOL_SETTINGS[_active_tool(context)]:
+            col.prop(context.scene.stylist, name)
 
 
 class STYLIST_PT_groups(_Panel):
@@ -146,6 +178,7 @@ class STYLIST_PT_guides(_Panel):
             row = col.row(align=True)
             row.operator('stylist.wall_add', icon='MESH_GRID')
             row.operator('stylist.wall_remove', icon='X')
+            col.prop(context.scene.stylist, 'snap')
         row = col.row(align=True)
         row.operator('stylist.select_all')
         row.operator('stylist.delete', icon='X')
@@ -428,6 +461,6 @@ class STYLIST_PT_shortcuts(_Panel):
                 row.label(text=words.say(what, context))
 
 
-CLASSES = (STYLIST_UL_groups, STYLIST_UL_variants, STYLIST_UL_cards, STYLIST_UL_profiles, STYLIST_PT_main, STYLIST_PT_groups, STYLIST_PT_guides, STYLIST_PT_curves,
+CLASSES = (STYLIST_UL_groups, STYLIST_UL_variants, STYLIST_UL_cards, STYLIST_UL_profiles, STYLIST_PT_main, STYLIST_PT_tool, STYLIST_PT_groups, STYLIST_PT_guides, STYLIST_PT_curves,
            STYLIST_PT_lock, STYLIST_PT_profiles, STYLIST_PT_mesh, STYLIST_PT_cards, STYLIST_PT_texture,
            STYLIST_PT_shortcuts)

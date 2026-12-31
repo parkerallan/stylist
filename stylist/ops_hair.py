@@ -11,7 +11,7 @@ from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, St
 from bpy.types import Operator
 from mathutils import Vector
 
-from . import build, core, geom, materials, overlay, texture_ops
+from . import build, core, geom, keep, materials, overlay, texture_ops
 from .ops_edit import done, hair_poll
 
 GROUP_COLOURS = [(0.35, 0.2, 0.1), (0.8, 0.55, 0.2), (0.15, 0.3, 0.6), (0.6, 0.15, 0.2), (0.2, 0.5, 0.3), (0.5, 0.3, 0.6)]
@@ -95,8 +95,44 @@ class STYLIST_OT_rebuild(Operator):
 
     def execute(self, context):
         core.clear_cache()
-        done(context, core.get_hair(context))
+        ob = core.get_hair(context)
+        build.rebuild(ob, ask_all=True)
+        done(context, ob, mesh=False)
         return {'FINISHED'}
+
+
+class STYLIST_OT_replace_edits(Operator):
+    bl_idname = 'stylist.replace_edits'
+    bl_label = 'Replace Mesh Edits'
+    bl_description = 'Build the mesh of these hair curves again, replacing the edits made to it'
+    bl_options = {'UNDO', 'INTERNAL'}
+
+    name: StringProperty(options={'HIDDEN', 'SKIP_SAVE'})
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(
+            self, event, title='Replace your mesh edits?', confirm_text='Replace',
+            message='This change needs a new mesh for hair you edited by hand. Cancel keeps your edits and undoes the change.')
+
+    def execute(self, context):
+        ob = bpy.data.objects.get(self.name)
+        if ob is None:
+            return {'CANCELLED'}
+        keep.replace_edits(ob)
+        done(context, ob, mesh=False)
+        return {'FINISHED'}
+
+    def cancel(self, context):
+        name = self.name
+
+        def back():
+            ob = bpy.data.objects.get(name)
+            if ob is not None and name in keep.waiting:
+                keep.keep_edits(ob)
+                overlay.tag()
+                overlay.redraw()
+                bpy.ops.ed.undo_push(message='Keep Mesh Edits')
+        bpy.app.timers.register(back, first_interval=0.0)
 
 
 # ---------------------------------------------------------------- groups
@@ -632,6 +668,9 @@ class STYLIST_OT_generate_uv(_Hair):
         if not ob.stylist.show_mesh:
             self.report({'INFO'}, 'Turn on Show Hair first')
             return {'CANCELLED'}
+        if ob.mode in {'EDIT', 'SCULPT'}:
+            self.report({'INFO'}, 'Go back to Object Mode first')
+            return {'CANCELLED'}
         build.rebuild(ob, with_uv=True)
         if not ob.stylist.has_uv:
             self.report({'INFO'}, 'There are no locks to unwrap yet')
@@ -640,7 +679,7 @@ class STYLIST_OT_generate_uv(_Hair):
         return {'FINISHED'}
 
 
-CLASSES = (STYLIST_OT_set_head, STYLIST_OT_new_hair, STYLIST_OT_rebuild, STYLIST_OT_group_add, STYLIST_OT_group_remove,
+CLASSES = (STYLIST_OT_set_head, STYLIST_OT_new_hair, STYLIST_OT_rebuild, STYLIST_OT_replace_edits, STYLIST_OT_group_add, STYLIST_OT_group_remove,
            STYLIST_OT_group_assign, STYLIST_OT_group_select, STYLIST_OT_snap_mirror, STYLIST_OT_apply_symmetry,
            STYLIST_OT_wall_add, STYLIST_OT_wall_remove, STYLIST_OT_wall_copy,
            STYLIST_OT_profile_toggle, STYLIST_OT_settings_copy, STYLIST_OT_generate_uv, STYLIST_OT_split_ends,

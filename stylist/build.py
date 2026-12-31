@@ -4,8 +4,9 @@ import math
 
 import bpy
 import numpy as np
+from mathutils.kdtree import KDTree
 
-from . import core, geom, materials
+from . import core, geom, keep, materials
 
 revision = 0   # bumped on every rebuild so the viewport overlay knows to refresh
 
@@ -359,20 +360,6 @@ def _tip_rows(fr, lk):
     return np.array(keep)
 
 
-def _radial(head, p):
-    """Away from the head's vertical axis at p: the side a lock lying on the head faces."""
-    if head is None:
-        c = np.zeros(3)
-    else:
-        bb = np.array([tuple(v) for v in head.bound_box])
-        c = (bb.min(0) + bb.max(0)) * 0.5
-    d = np.array(p, dtype=float) - c
-    d[2] = 0.0
-    if np.linalg.norm(d) < 1e-9:
-        return np.array([0.0, -1.0, 0.0])
-    return d / np.linalg.norm(d)
-
-
 def _tube_faces_outward(V, F, centers, k):
     """Wind the tube's faces outward, judged over all its side faces (one face alone can be degenerate)."""
     m = len(centers)
@@ -434,7 +421,7 @@ def build_lock(h, g, bvh, scene, tol, root=None, extra=(), gs=0.0, snap=None, ro
         pos[0] = snap[0]
         T, S, N = geom.frames_transport(pos, snap[5])
     else:
-        T, S, N = geom.frames_transport(pos, _radial(h.head, pos[0]), up=np.array([0.0, 0.0, 1.0]))
+        T, S, N = geom.frames_transport(pos, core.outward(bvh, pos[:1])[0], up=np.array([0.0, 0.0, 1.0]))
     rot = lk.vary_rotation * (2 * r_rot - 1)
     rad = _lock_radius(lk, gfr, wr) * (1.0 - lk.vary_width * r_width)
     if lk.noise > 0:
@@ -588,6 +575,7 @@ def _fork_mesh(nodes, lk, cut=None, edges=None, island=0):
         u = np.concatenate([[0.0], np.cumsum(ring)]) * float(np.median(rad))
         C = geom.grid_corners(F, k, True, u, geom.lengths_along(mid), island)
         drop = set()
+        openings = []
         for key, rows, partner in (cut or {}).get(node.g.uid, []):
             rs = sorted({int(r) for r in rows if r0 <= r <= r1})
             if not rs:
@@ -599,7 +587,22 @@ def _fork_mesh(nodes, lk, cut=None, edges=None, island=0):
             e2 = e2 / np.maximum(np.linalg.norm(e2, axis=1), 1e-12)[:, None]
             e = e2.mean(0)
             e = e / np.linalg.norm(e) if np.linalg.norm(e) > 1e-9 else np.array([1.0, 0.0])
-            chain = _chain(prof, e)
+            openings.append((key, rs, loc, _chain(prof, e)))
+        sides = {}
+        for n, (_key, rs, _loc, chain) in enumerate(openings):
+            for j in chain[:-1]:
+                sides.setdefault(j, []).append(n)
+        for j, ns in sides.items():
+            if len(ns) < 2 or not any(len(set(openings[a][1]) & set(openings[b][1])) > 1 for a in ns for b in ns if a < b):
+                continue
+            # a side of the curve facing two fills stays closed, so each fill keeps its own opening
+            for n in ns:
+                chain = openings[n][3]
+                if len(chain) > 2 and chain[0] == j:
+                    chain.pop(0)
+                elif len(chain) > 2 and chain[-2] == j:
+                    chain.pop()
+        for key, rs, loc, chain in openings:
             rings = V[:len(c) * k].reshape(len(c), k, 3)
             for r, l in zip(rs, loc):
                 edges.setdefault(key, {}).setdefault((node.g.uid, r), rings[l, chain].copy())
@@ -670,8 +673,10 @@ def _fill_mesh(w, EA, EB, PA, PB, hint, island):
             cb = cb[::-1]
         width = float(np.linalg.norm(cb[0] - ca[0]))
         lift = ((w.bulge * width + w.offset) * bump)[:, None] * up[k][None, :]
-        top.append(ca[0] + (cb[0] - ca[0]) * s[:, None] + lift)
-        bot.append(ca[-1] + (cb[-1] - ca[-1]) * s[:, None] + lift)
+        for out, i in ((top, 0), (bot, -1)):
+            # no bulge where the two curves already meet
+            gap = float(np.linalg.norm(cb[i] - ca[i]))
+            out.append(ca[i] + (cb[i] - ca[i]) * s[:, None] + (lift if gap > 1e-9 else 0.0))
         ca_all.append(ca)
         cb_all.append(cb)
     top, bot = np.array(top), np.array(bot)
@@ -679,14 +684,16 @@ def _fill_mesh(w, EA, EB, PA, PB, hint, island):
             for k in range(n - 1) for c in range(seg)]
     v = geom.lengths_along(mids)
     u = np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(top.mean(0), axis=0), axis=1))])
-    m = (n - 1) // 2 * seg + seg // 2
+    # the top faces out and the bottom in, judged over the whole surface: single rows can be pinched to nothing
+    G = np.array(grid)
+    row = G[:, 0] // cols
 
-    def facing(Vs, F, want):
-        if F and float(np.dot(geom.face_normal(Vs, F[min(m, len(F) - 1)]), want)) < 0:
-            return [list(reversed(f)) for f in F]
-        return F
-    Ft = facing(top.reshape(-1, 3), grid, up[n // 2])
-    Fb = facing(bot.reshape(-1, 3), grid, -up[n // 2])
+    def area(Vs):
+        q = Vs.reshape(-1, 3)[G]
+        return float((np.cross(q[:, 2] - q[:, 0], q[:, 3] - q[:, 1]) * (up[row] + up[row + 1])).sum())
+    turn = area(top) + area(bot) < 0
+    back = [list(reversed(f)) for f in grid]
+    Ft, Fb = (back, grid) if turn else (grid, back)
     Ct = geom.grid_corners(Ft, cols, False, u, v, island)
     Cb = geom.grid_corners(Fb, cols, False, u, v, island + 1)
     V = [top.reshape(-1, 3), bot.reshape(-1, 3)]
@@ -694,7 +701,7 @@ def _fill_mesh(w, EA, EB, PA, PB, hint, island):
     F = Ft + [[i + nb for i in f] for f in Fb]
     C = Ct + Cb
     base = 2 * nb
-    for k, out in ((0, -T[0]), (n - 1, T[-1])):
+    for k in (0, n - 1):
         ia = list(range(base, base + len(ca_all[k]) - 2))
         V.append(ca_all[k][1:-1].reshape(-1, 3))
         base += len(ia)
@@ -703,8 +710,8 @@ def _fill_mesh(w, EA, EB, PA, PB, hint, island):
         base += len(ib)
         f = ([k * cols + c for c in range(cols)] + ib + [nb + k * cols + c for c in reversed(range(cols))]
              + list(reversed(ia)))
-        Vall = np.vstack(V)
-        if float(np.dot(geom.face_normal(Vall, f), out)) < 0:
+        # the end runs along its shared edges the other way from the top surface
+        if (k == 0) != turn:
             f = list(reversed(f))
         F.append(f)
         C.append(None)
@@ -726,6 +733,108 @@ def fill_path(w, side):
 
 def path_text(path):
     return ';'.join(f'{u},{a:g},{b:g}' for u, a, b in path)
+
+
+def shift_fills(h, uid):
+    """A point was added before the first point of this curve: fills stay on the points they were made between."""
+    for w in h.walls:
+        for s in ('a', 'b'):
+            if getattr(w, s) == uid:
+                for key in ('u' + s + '0', 'u' + s + '1'):
+                    if getattr(w, key) >= 0:
+                        setattr(w, key, getattr(w, key) + 1)
+        for i, key in ((0, 'pa'), (1, 'pb')):
+            if getattr(w, key):
+                setattr(w, key, path_text([(u, x + (u == uid and x >= 0), y + (u == uid and y >= 0))
+                                           for u, x, y in fill_path(w, i)]))
+
+
+def _nearest_on(Q, P):
+    """The closest place on the polyline Q for each point of P: (positions, segment + fraction along it)."""
+    a, d = Q[:-1], np.diff(Q, axis=0)
+    t = np.clip(((P[:, None] - a[None]) * d[None]).sum(2) / np.maximum((d * d).sum(1), 1e-18)[None], 0, 1)
+    at = a[None] + d[None] * t[..., None]
+    j = np.argmin(np.linalg.norm(at - P[:, None], axis=2), axis=1)
+    r = np.arange(len(P))
+    return at[r, j], j + t[r, j]
+
+
+def snap_join(h, uid):
+    """Fill between a new curve and the nearest curve of its group on each side, along the stretch where the gap
+    between their meshes is smaller than a curve's width. A fill that joined those two curves is replaced."""
+    gm = core.guide_map(h)
+    g = gm[uid]
+    if g.lock.braid or len(g.points) < 2:
+        return 0
+    n = 64
+
+    def line(x):
+        pts, u = geom.spline(core.coords(x), 12)
+        P, (u,), L = geom.resample(pts, np.linspace(0, 1, n), (u,))
+        w = np.interp(u, np.arange(len(x.points)), np.abs([p.width for p in x.points]))
+        return P, u, L, w * core.root_of(h, x, gm).lock.radius
+    P, u, L, r = line(g)
+    if L < 1e-9:
+        return 0
+    T = geom.tangents(P)
+    across = geom.unit(np.cross(T, core.outward(core.head_bvh(h.head), P)))
+    near = {-1: [], 1: []}
+    for c in h.guides:
+        if c.uid == uid or c.group != g.group or len(c.points) < 2 or core.root_of(h, c, gm).lock.braid:
+            continue
+        Q, uq, Lq, rq = line(c)
+        if Lq < 1e-9:
+            continue
+        at, j = _nearest_on(Q, P)
+        d = at - P
+        dist = np.linalg.norm(d, axis=1)
+        Tq = geom.tangents(Q)[np.clip(np.round(j).astype(int), 0, n - 1)]
+        width = r + np.interp(j, np.arange(n), rq)
+        # side by side: close, running the same way, and not past the end of the other curve
+        ok = (dist < 2 * width) & (np.abs((T * Tq).sum(1)) > 0.5) & (np.abs((d * Tq).sum(1)) < 0.15 * dist + L / n)
+        side = np.where((d * across).sum(1) >= 0, 1, -1)
+        for s in (-1, 1):
+            hit = np.concatenate([[False], ok & (side == s), [False]]).astype(int)
+            starts, ends = np.nonzero(np.diff(hit) == 1)[0], np.nonzero(np.diff(hit) == -1)[0] - 1
+            if not len(starts):
+                continue
+            k = int(np.argmax(ends - starts))
+            i0, i1 = int(starts[k]), int(ends[k])
+            w = float(width[i0:i1 + 1].mean())
+            if (i1 - i0) / (n - 1) * L < w:
+                continue
+            f = np.full(n, np.inf)
+            f[i0:i1 + 1] = dist[i0:i1 + 1]
+            near[s].append((c.uid, f, i0 / (n - 1), i1 / (n - 1), j[i0] / (n - 1), j[i1] / (n - 1), w, uq, Lq))
+    picked = []
+    for s in (-1, 1):
+        if near[s]:
+            D = np.array([x[1] for x in near[s]])
+            best = np.argmin(D, axis=0)[np.isfinite(D.min(0))]
+            picked.append(near[s][int(np.bincount(best).argmax())])
+    if len(picked) == 2 and picked[0][0] == picked[1][0]:
+        picked = [max(picked, key=lambda x: x[3] - x[2])]
+    style = None
+    if len(picked) == 2:
+        pair = {core.root_of(h, gm[x[0]], gm).uid for x in picked}
+        for i in reversed(range(len(h.walls))):
+            w = h.walls[i]
+            if len(pair) == 2 and {core.root_of(h, gm[x], gm).uid for x in (w.a, w.b) if x in gm} == pair:
+                style = (w.segments, w.bulge, w.offset)
+                h.walls.remove(i)
+
+    def end(f, length, w):
+        # an end that sticks out by less than a curve's width is taken in, so the ends line up
+        return 0.0 if f * length < w else 1.0 if (1 - f) * length < w else f
+    at_u = np.linspace(0, 1, n)
+    for cu, _f, f0, f1, q0, q1, w, uq, Lq in picked:
+        x = h.walls.add()
+        x.a, x.b = uid, cu
+        x.ua0, x.ua1 = (float(np.interp(end(f, L, w), at_u, u)) for f in (f0, f1))
+        x.ub0, x.ub1 = (float(np.interp(end(f, Lq, w), at_u, uq)) for f in (q0, q1))
+        if style is not None:
+            x.segments, x.bulge, x.offset = style
+    return len(picked)
 
 
 def _side(gm, path):
@@ -773,6 +882,97 @@ def _side_at(segs, t):
     return segs[-1][0], segs[-1][2]
 
 
+def _rows_on(sides, have):
+    """Where the rows already set on a fill's curves fall along the fill."""
+    out = []
+    for sd in sides:
+        for uid, f0, f1, _L, t0, t1 in sd:
+            if abs(f1 - f0) < 1e-9:
+                continue
+            for f in have.get(uid, ()):
+                x = (f - f0) / (f1 - f0)
+                if -1e-9 <= x <= 1 + 1e-9:
+                    out.append(t0 + min(max(x, 0.0), 1.0) * (t1 - t0))
+    return out
+
+
+def _fill_order(plans, natural):
+    """The fills, each after one it shares a curve with where there is one, with the row distance its joined set uses."""
+    left = list(plans)
+    while left:
+        run, used = [left.pop(0)], set()
+        k = 0
+        while k < len(run):
+            used |= {x[0] for sd in run[k][1] for x in sd}
+            for q in list(left):
+                if used & {x[0] for sd in q[1] for x in sd}:
+                    left = [x for x in left if x is not q]
+                    run.append(q)
+                    used |= {x[0] for sd in q[1] for x in sd}
+            k += 1
+        gap = min(max(sum(x[3] for x in sd) for sd in p[1]) / (natural(p[1]) + 1) for p in run)
+        for p in run:
+            yield p, max(gap, 1e-9)
+
+
+def _meet(EA, EB, PA, PB, hint):
+    """Where two curves' meshes overlap there is no room for a fill: their openings meet halfway instead.
+    Returns pairs of opening corners that become one."""
+    T = geom.tangents((PA + PB) * 0.5)
+    up = geom.unit(np.cross(T, PB - PA))
+    up[(up * hint).sum(1) < 0] *= -1
+    pairs = []
+    for k in range(len(PA)):
+        d = PB[k] - PA[k]
+        d = d - T[k] * np.dot(d, T[k])      # only the gap sideways counts
+        gap = float(np.linalg.norm(d))
+        a, b = EA[k], EB[k]
+        if gap < 1e-9 or len(a) < 2 or len(b) < 2:
+            continue
+        if np.dot(a[0] - a[-1], up[k]) < 0:
+            a = a[::-1]
+        if np.dot(b[0] - b[-1], up[k]) < 0:
+            b = b[::-1]
+        tight = [np.dot(b[i] - a[i], d) <= 0.05 * gap * gap for i in (0, -1)]
+        pairs += [(a[i], b[i]) for i, x in zip((0, -1), tight) if x]
+        if all(tight) and len(a) == len(b):
+            pairs += list(zip(a[1:-1], b[1:-1]))
+    return pairs
+
+
+def _pull_together(pairs, tol):
+    """A function moving every corner in the pairs to the middle of the corners it was paired with."""
+    pts = np.array(pairs, dtype=float).reshape(-1, 3)
+    kd = KDTree(len(pts))
+    for i, p in enumerate(pts):
+        kd.insert(p, i)
+    kd.balance()
+    group = list(range(len(pts)))
+
+    def find(x):
+        while group[x] != x:
+            x = group[x]
+        return x
+    for i in range(0, len(pts), 2):
+        group[find(i)] = find(i + 1)
+    for i, p in enumerate(pts):
+        for _c, j, _d in kd.find_range(p, tol):
+            group[find(i)] = find(j)
+    where = {}
+    for i in range(len(pts)):
+        where.setdefault(find(i), []).append(pts[i])
+    where = {k: np.mean(np.unique(np.round(v, 9), axis=0), axis=0) for k, v in where.items()}
+
+    def move(V):
+        V = np.array(V, dtype=float)
+        for i in range(len(V)):
+            _c, j, d = kd.find(V[i])
+            if d is not None and d <= tol:
+                V[i] = where[find(j)]
+        return V
+    return move
+
+
 def _build_fills(h, gm, all_g, drawn, bvh, scene, tol, emit):
     """Curves joined by fills, each joined set as one mesh. Returns the uids of the curves built here."""
     roots_of = {u: core.root_of(h, gm[u], all_g).uid for u in gm}
@@ -796,13 +996,16 @@ def _build_fills(h, gm, all_g, drawn, bvh, scene, tol, emit):
                 out[nd.g.uid] = (f, nd)
         return out
     first = node_map(None)
-    extra, clear = {}, {}
-    for p in plans:
+    extra, clear, have = {}, {}, {}
+
+    def natural(sides):
+        return max(max(len(_side_t(sd, first)) - len(sd) for sd in sides), 1)
+    for p, gap in _fill_order(plans, natural):
         w, sides, _f, _ = p
         # one set of rows for both curves along the fill, evenly spaced, as many as the curve with more had there,
         # plus a row wherever a split or branch leaves
-        n = max(len(_side_t(sd, first)) - len(sd) for sd in sides)
-        even = np.linspace(0, 1, max(n, 1) + 2)
+        n = max(int(round(max(sum(x[3] for x in sd) for sd in sides) / gap)) - 1, 1)
+        even = np.linspace(0, 1, n + 2)
         forks = [x[4] for sd in sides for x in sd[1:]]      # where a side turns into a split or branch
         for sd in sides:
             for uid, f0, f1, L, t0, t1 in sd:
@@ -819,6 +1022,11 @@ def _build_fills(h, gm, all_g, drawn, bvh, scene, tol, emit):
                 even[j] = tf
             else:
                 even = np.append(even, tf)
+        # where another fill already runs along one of these curves, go on from its rows
+        old = np.array(_rows_on(sides, have))
+        if len(old):
+            lone = np.abs(even[:, None] - old[None]).min(1) > 0.6 / (n + 1)
+            even = np.concatenate([old, even[lone], forks, [0.0, 1.0]])
         T = _merge_rows(np.clip(even, 0, 1), 1e-6)
         if len(T) < 2:
             continue
@@ -826,7 +1034,27 @@ def _build_fills(h, gm, all_g, drawn, bvh, scene, tol, emit):
         for sd in sides:
             for t in T:
                 uid, f = _side_at(sd, t)
-                extra.setdefault(uid, []).append(f)
+                have.setdefault(uid, []).append(f)
+    # fills that share a curve need all of its rows, so their openings match
+    for _ in range(len(plans) + 1):
+        grew = False
+        for p in plans:
+            if p[3] is None:
+                continue
+            new = [t for t in _rows_on(p[1], have) if np.abs(p[3] - t).min() > 1e-6]
+            if new:
+                grew = True
+                more = _merge_rows(np.concatenate([p[3], new]), 1e-6)
+                for sd in p[1]:
+                    for t in more:
+                        if np.abs(p[3] - t).min() > 1e-6:
+                            uid, f = _side_at(sd, t)
+                            if np.abs(np.array(have[uid]) - f).min() > 1e-7:
+                                have[uid].append(f)
+                p[3] = more
+        if not grew:
+            break
+    extra = {u: list(_merge_rows(np.array(f))) for u, f in have.items()}
     nodes = node_map(extra, clear)
     cut, edges, fill_parts = {}, {}, []
     for i, (w, sides, _f, T) in enumerate(plans):
@@ -889,6 +1117,7 @@ def _build_fills(h, gm, all_g, drawn, bvh, scene, tol, emit):
             out_f.extend([[i + base for i in x] for x in fs])
             out_c.extend(cs)
             base += sum(len(V) for V in vs)
+        joins, pairs = [], []
         for i, w, rows, P in fill_parts:
             if find(roots_of[rows[0][0][0]]) != comp or (i, 0) not in edges or (i, 1) not in edges:
                 continue
@@ -898,7 +1127,16 @@ def _build_fills(h, gm, all_g, drawn, bvh, scene, tol, emit):
                 continue
             NA = np.array([nodes[u][1].rows['N2'][r] for u, r in rows[0]])
             NB = np.array([nodes[u][1].rows['N2'][r] for u, r in rows[1]])
-            V, F, C, island = _fill_mesh(w, EA, EB, P[0], P[1], NA + NB, island)
+            joins.append((w, EA, EB, P, NA + NB))
+            pairs += _meet(EA, EB, P[0], P[1], NA + NB)
+        opened = np.array(edges.get('opened', []), dtype=float).reshape(-1, 3)
+        if pairs:
+            move = _pull_together(pairs, tol)
+            out_v = [move(V) for V in out_v]
+            joins = [(w, [move(e) for e in EA], [move(e) for e in EB], P, N) for w, EA, EB, P, N in joins]
+            opened = np.vstack([opened, move(opened)])
+        for w, EA, EB, P, N in joins:
+            V, F, C, island = _fill_mesh(w, EA, EB, P[0], P[1], N, island)
             out_v.append(V)
             out_f.extend([[j + base for j in x] for x in F])
             out_c.extend(C)
@@ -908,8 +1146,7 @@ def _build_fills(h, gm, all_g, drawn, bvh, scene, tol, emit):
             continue
         V, F, _t, C = geom.weld(np.vstack(out_v), out_f, tol, corners=out_c)
         # where a curve's mesh divides inside a fill, the opening and the fill can leave small gaps: close them
-        near = {tuple(x) for x in np.round(np.array(edges.get('opened', [])).reshape(-1, 3)
-                                            / max(tol, 1e-12)).astype(np.int64)}
+        near = {tuple(x) for x in np.round(opened / max(tol, 1e-12)).astype(np.int64)}
         q = np.round(V / max(tol, 1e-12)).astype(np.int64)
         count = {}
         for f in F:
@@ -929,16 +1166,19 @@ def _build_fills(h, gm, all_g, drawn, bvh, scene, tol, emit):
             F = [[int(remap[i]) for i in f] for f in F]
         C, _n = geom.flat_corners(V, F, C, island)
         if F:
-            emit(V, F, C, gm[members[0]])
+            emit(V, F, C, gm[members[0]], members)
     return built
 
 
-def build_curves(h, bvh, scene, tol):
+def build_curves(h, bvh, scene, tol, keys=None):
+    """keys, if given, gets the root curves each returned piece was made from."""
     gm = {g.uid: g for g in h.guides if len(g.points) >= 2 and core.visible(h, g)}
     group_index = {grp.uid: i for i, grp in enumerate(h.groups)}
     pieces = []
 
-    def emit(V, F, C, guide):
+    def emit(V, F, C, guide, members=None):
+        if keys is not None:
+            keys.append(sorted(members or [guide.uid]))
         grp = core.group_by_uid(h, guide.group)
         if grp is not None and grp.mirror:
             Vm, Fm, Cm = geom.mirror_piece(V, F, C)
@@ -1031,36 +1271,43 @@ def write_mesh(me, V, F, UVs, MI, smooth, sharp_angle=None):
     me.update()
 
 
-def pieces_for(ob):
+def pieces_for(ob, keys=None):
     h = ob.stylist
     bvh = core.head_bvh(h.head)
     tol = core.head_size(h.head) * 1e-5
     if h.mode == 'CARDS':
         return build_cards(h, bvh, tol)
-    return build_curves(h, bvh, bpy.context.scene, tol)
+    return build_curves(h, bvh, bpy.context.scene, tol, keys)
 
 
 def sharp_angle_of(h):
     return h.sharp_angle if (h.mode == 'CURVES' and h.smooth and h.sharp) else None
 
 
-def rebuild(ob, with_uv=False):
+def rebuild(ob, with_uv=False, replace=(), ask_all=False):
     """Rebuild the hair object's mesh from its guides. Curve hair gets UVs only when `with_uv` (the Generate UVs
-    button); any other rebuild clears them, as an edit would leave them out of date."""
+    button); any other rebuild clears them, as an edit would leave them out of date. Curve hair the user edited in
+    Edit Mode is kept (keep.py), except the pieces in `replace`; ask_all asks about every edited piece."""
     global revision
     h = ob.stylist
-    pieces = pieces_for(ob) if h.show_mesh else []
-    uv = h.mode == 'CARDS'
+    if ob.mode in {'EDIT', 'SCULPT'}:
+        # the mesh is being edited right now: rebuild once that is done
+        from . import props
+        props.rebuild_later(ob)
+        return
     if h.mode == 'CURVES':
-        uv = bool(with_uv and pieces)
-        if uv:
-            pieces = pack_curve_uvs(pieces)
-        if h.has_uv != uv:
-            h.has_uv = uv
-    V, F, UVs, MI = assemble(pieces, uv)
-    materials.ensure(ob)        # before the polygons: changing the slots resets every polygon's material
-    write_mesh(ob.data, V, F, UVs, MI, h.smooth if h.mode == 'CURVES' else True, sharp_angle_of(h))
-    tris = geom.tri_count(F)
+        keys = []
+        pieces = pieces_for(ob, keys) if h.show_mesh else []
+        some = keep.write(ob, pieces, keys, with_uv, replace, ask_all)
+        if h.has_uv != bool(with_uv and some):
+            h.has_uv = bool(with_uv and some)
+        tris = len(ob.data.loops) - 2 * len(ob.data.polygons)
+    else:
+        pieces = pieces_for(ob) if h.show_mesh else []
+        V, F, UVs, MI = assemble(pieces, True)
+        materials.ensure(ob)    # before the polygons: changing the slots resets every polygon's material
+        write_mesh(ob.data, V, F, UVs, MI, True, None)
+        tris = geom.tri_count(F)
     if h.tri_count != tris:
         h.tri_count = tris
     revision += 1

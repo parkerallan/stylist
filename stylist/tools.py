@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""The Stylist tools in the 3D viewport toolbar, and their shortcuts."""
+"""The Stylist tools, picked in the Stylist menu (ui.py), and their shortcuts."""
+import sys
+
 import bpy
 from bpy.types import WorkSpaceTool
 
@@ -41,10 +43,6 @@ SHORTCUTS = [
 ]
 
 
-def _settings_common(layout, st):
-    layout.prop(st, 'slide')
-
-
 class StylistSelectTool(WorkSpaceTool):
     bl_space_type = 'VIEW_3D'
     bl_context_mode = 'OBJECT'
@@ -58,9 +56,6 @@ class StylistSelectTool(WorkSpaceTool):
         ('stylist.select_linked', {'type': 'LEFTMOUSE', 'value': 'DOUBLE_CLICK'}, None),
     ) + COMMON
 
-    def draw_settings(context, layout, tool):
-        _settings_common(layout, context.scene.stylist)
-
 
 class StylistDrawTool(WorkSpaceTool):
     bl_space_type = 'VIEW_3D'
@@ -72,9 +67,6 @@ class StylistDrawTool(WorkSpaceTool):
     bl_keymap = (
         ('stylist.draw', {'type': 'LEFTMOUSE', 'value': 'PRESS'}, None),
     ) + COMMON
-
-    def draw_settings(context, layout, tool):
-        layout.prop(context.scene.stylist, 'simplify')
 
 
 class StylistScissorsTool(WorkSpaceTool):
@@ -88,9 +80,6 @@ class StylistScissorsTool(WorkSpaceTool):
         ('stylist.scissors', {'type': 'LEFTMOUSE', 'value': 'PRESS'}, None),
         ('stylist.scissors', {'type': 'LEFTMOUSE', 'value': 'PRESS', 'ctrl': True}, None),
     ) + COMMON
-
-    def draw_settings(context, layout, tool):
-        layout.prop(context.scene.stylist, 'scissors_delete')
 
 
 class StylistBrushTool(WorkSpaceTool):
@@ -107,29 +96,41 @@ class StylistBrushTool(WorkSpaceTool):
         ('stylist.brush_size', {'type': 'RIGHT_BRACKET', 'value': 'PRESS', 'repeat': True}, {'properties': [('factor', 1.2)]}),
     ) + COMMON
 
-    def draw_settings(context, layout, tool):
-        st = context.scene.stylist
-        layout.prop(st, 'brush_size')
-        layout.prop(st, 'brush_strength')
-        layout.prop(st, 'brush_front_only')
-        _settings_common(layout, st)
-
 
 TOOLS = (StylistSelectTool, StylistDrawTool, StylistScissorsTool, StylistBrushTool)
+
+
+def _toolbar():
+    from bl_ui.space_toolsystem_common import ToolSelectPanelHelper
+    return ToolSelectPanelHelper._tool_class_from_space_type('VIEW_3D')
+
+
+def _menu_tools(context):
+    """Blender can only switch to tools it finds in its toolbar's list. This entry gives it ours, except when the
+    toolbar (or its pop-up) is being drawn: they are shown in the Stylist menu instead."""
+    caller = sys._getframe(1).f_back
+    if caller is not None and caller.f_code.co_name == 'draw_cls':
+        return ()
+    return tuple(t._bl_tool for t in TOOLS)
 
 
 def register():
     if bpy.app.background:
         return
-    bpy.utils.register_tool(StylistSelectTool, separator=True, group=False)
-    bpy.utils.register_tool(StylistDrawTool, after={StylistSelectTool.bl_idname})
-    bpy.utils.register_tool(StylistScissorsTool, after={StylistDrawTool.bl_idname})
-    bpy.utils.register_tool(StylistBrushTool, after={StylistScissorsTool.bl_idname})
+    for t in TOOLS:
+        bpy.utils.register_tool(t)
+    listed = _toolbar()._tools['OBJECT']
+    ours = [t._bl_tool for t in TOOLS]
+    listed[:] = [item for item in listed if not any(item is o for o in ours)] + [_menu_tools]
 
 
 def unregister():
     if bpy.app.background:
         return
+    listed = _toolbar()._tools['OBJECT']
+    if _menu_tools in listed:
+        listed.remove(_menu_tools)
+        listed.extend(t._bl_tool for t in TOOLS)   # unregister_tool looks for them here
     for t in reversed(TOOLS):
         try:
             bpy.utils.unregister_tool(t)

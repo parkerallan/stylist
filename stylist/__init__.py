@@ -6,16 +6,17 @@ Layout:
   props.py              everything stored in the .blend file
   core.py, view.py      the head's surface, guide helpers, screen <-> head space
   build.py              guides -> the hair mesh
+  keep.py               keeps the user's own edits of the hair mesh
   overlay.py            guides drawn in the viewport
   ops_edit.py           draw, select, move, brush, scissors and the one-click edits
   ops_hair.py           head, hair, groups, symmetry, connected edges, hair from one curve, UVs
   texture_ops.py        the strand texture inside Blender
-  tools.py, ui.py       toolbar tools, shortcuts and the sidebar tab
+  tools.py, ui.py       tools, shortcuts and the sidebar tab
 """
 import bpy
 from bpy.app.handlers import persistent
 
-from . import build, core, materials, ops_edit, ops_hair, overlay, props, texture_ops, tools, ui, words
+from . import build, core, keep, materials, ops_edit, ops_hair, overlay, props, texture_ops, tools, ui, words
 
 _CLASSES = ops_edit.CLASSES + ops_hair.CLASSES + texture_ops.CLASSES + ui.CLASSES
 
@@ -24,6 +25,7 @@ _CLASSES = ops_edit.CLASSES + ops_hair.CLASSES + texture_ops.CLASSES + ui.CLASSE
 def _refresh(*_args):
     """After undo, redo or loading a file the meshes are already right; the caches are not."""
     core.clear_cache()
+    keep.waiting.clear()
     overlay.tag()
 
 

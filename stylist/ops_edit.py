@@ -733,6 +733,8 @@ class STYLIST_OT_draw(Operator):
         for p in g.points:
             p.select = True
         h.active_guide = g.uid
+        if h.mode == 'CURVES' and context.scene.stylist.snap:
+            build.snap_join(h, g.uid)
         done(context, ob)
         return {'FINISHED'}
 
@@ -1170,6 +1172,7 @@ class STYLIST_OT_extend(_Edit):
             p.width, p.tilt, p.scale_y = w, t, y
             if at_root:
                 g.points.move(len(g.points) - 1, 0)
+                build.shift_fills(h, g.uid)
             made.append((g.uid, 0 if at_root else len(g.points) - 1))
         bvh = core.head_bvh(h.head)
         for uid, i in grow:
